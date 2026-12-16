@@ -215,6 +215,16 @@ In other words: at the current rate (~€0.475/day saved), a €600 GPU pays bac
 
 ---
 
+### 3.7 CI pipeline — Docker image published on tag (Gitea Actions → registry <REGISTRY_IP>)
+
+Since 2026-12-16 the repository carries a Gitea Actions pipeline (`.gitea/workflows/publish-image.yml`) that builds the **llama-tokmeter** image (`meter/Dockerfile`: `python:3.12-alpine` + `meter.py`, healthcheck included) and publishes it to the **local registry `<REGISTRY_IP>:5000`** (plain HTTP, anonymous push accepted — verified 2026-12-16):
+
+- **Trigger**: push of a `v*` tag (or manual dispatch). Published images: `<REGISTRY_IP>:5000/llama-tokmeter:<tag>` and `:latest`.
+- **Builder**: [kaniko](https://github.com/GoogleContainerTools/kaniko) (`gcr.io/kaniko-project/executor:v1.23.2-debug`, `--insecure` option for plain-HTTP push — tested on the v1.23.2 binary) — **no Docker daemon required**; the source is fetched as a tarball of the tag (public repository), so no checkout nor node either.
+- **Unraid side**: simply `docker pull <REGISTRY_IP>:5000/llama-tokmeter:latest` — the registry must first be declared insecure in dockerd (`<REGISTRY_IP>:5000` in `insecure-registries`, then restart the Docker daemon). Environment variables and state volume (`/state`) unchanged compared to the current template (§6.7).
+- **Prerequisite — runner**: Gitea Actions requires an online `act_runner`. Template provided: `templates/my-gitea-act-runner.xml` (image `gitea/act_runner`, Docker socket mounted, label `ubuntu-latest`). Setup: registration token from Gitea (repo → Settings → Actions → Runners), pasted into the template variable, then start (self-registration on first boot). ⚠️ The Docker socket grants root-equivalent host access: trusted-DMZ container only.
+- **Release procedure**: `git tag -a vNEXT -m "…" && git push origin vNEXT` → the image is published automatically. (As of 2026-12-16: no run history — the runner must be deployed via the template above; the first run will exercise the pipeline end to end.)
+
 ## 4. Chronological deployment history (UTC)
 
 | Date/time (UTC) | Event |

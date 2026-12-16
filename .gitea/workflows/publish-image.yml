@@ -1,0 +1,47 @@
+name: publish-image
+
+# Build the llama-tokmeter Docker image and push it to the local registry
+# <REGISTRY_IP>:5000 (plain HTTP registry, anonymous push allowed) on every
+# git tag v* (and on manual dispatch). Unraid side: just pull the image
+# (the registry must be declared as insecure-registries in dockerd, see
+# README §3.7).
+#
+# The job runs inside the kaniko debug image: no Docker daemon is required
+# (kaniko builds the image inside its own container, --insecure = plain HTTP
+# push to the registry). The source is fetched as a tarball of the tag
+# (the repository is public), so no checkout/node step is needed either.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest
+    container:
+      image: gcr.io/kaniko-project/executor:v1.23.2-debug
+    steps:
+      - name: Récupération du code (archive du ref)
+        run: |
+          set -e
+          REF="${GITHUB_REF_NAME:-main}"
+          BASE="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/archive"
+          wget -q -O /tmp/src.tar.gz "${BASE}/${REF}.tar.gz"
+          tar -xzf /tmp/src.tar.gz -C /tmp
+          SRC=$(find /tmp -maxdepth 1 -type d -name 'llama-monitoring-*' | head -1)
+          echo "source: ${SRC}"
+          echo "SRC=${SRC}" >> "${GITHUB_ENV}"
+
+      - name: Build et push vers <REGISTRY_IP>:5000
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          [ -n "${TAG}" ] || TAG="manual"
+          /kaniko/executor \
+            --context="${SRC}/meter" \
+            --dockerfile="${SRC}/meter/Dockerfile" \
+            --destination="<REGISTRY_IP>:5000/llama-tokmeter:${TAG}" \
+            --destination="<REGISTRY_IP>:5000/llama-tokmeter:latest" \
+            --insecure
