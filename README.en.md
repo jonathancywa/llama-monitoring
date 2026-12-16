@@ -687,25 +687,27 @@ No `-p` (macvlan — §2.2): HTTP on port 3000 of the DMZ IP, SSH on the contain
 
 ---
 
-## 7. Home Assistant: the `llama_meter` integration (HACS), entities, migration
+## 7. Home Assistant: the `llama_meter` integration (Marketplace), entities, migration
 
 ### 7.1 The `llama_meter` v1.0.0 integration
 
-Repo: **`cywa/llama-meter-ha`** on the local Gitea — `http://<GITEA_IP>:3000/cyra/llama-meter-ha.git` (public, anonymous clone verified → HACS-compatible). Code: `custom_components/llama_meter/` (aiohttp coordinator + OpenMetrics parse, config flow with connection test, sensors + binary sensor, FR/EN translations, `hacs.json`). Repo README in English, already pushed.
+Source repo: **`cywa/llama-meter-ha`** on the local Gitea — `http://<GITEA_IP>:3000/cywa/llama-meter-ha.git` (self-hosted working source, public, anonymous clone verified; note: the Gitea owner is **`cywa`**, spell it exactly). This repo is **mirrored to GitHub**: `https://github.com/jonathancywa/llama-meter-ha` (automatic mirror — Gitea-side push-mirror or documented dual-push; either mechanism keeps the GitHub mirror up to date). The integration is released as version **1.0.0** (git tag **`v1.0.0`**). Code: `custom_components/llama_meter/` (aiohttp coordinator + OpenMetrics parse, config flow with connection test, sensors + binary sensor, FR/EN translations, `hacs.json`). Repo README in English, already pushed.
 
 The integration **polls `http://<TOKMETER_IP>:9101/metrics` every 60 s** (configurable interval) and exposes the meter's 7 metrics (§3.1) as HA entities. It **replaces the old `rest:` sensors** (same data, zero YAML, plus GPU payback and meter status).
 
-**HACS installation (recommended)**:
+**Installation via the Home Assistant Marketplace (recommended)**:
 
-1. **HACS** → ⋮ menu → **Repositories**.
+Since Home Assistant **2026.11**, HACS becomes the **Home Assistant Marketplace** (ex-HACS) — and it accepts **only GitHub repositories** as custom repositories: any other URL (Gitea, GitLab, Forgejo…) fails with « Could not read a GitHub repository from `<url>` ». GitLab/Gitea/Forgejo support is requested in the official **home-assistant/discussions #5404** (not deployed yet); the contributors doc states that custom repositories « need a GitHub connection ». Hence the decision taken: **mirror the repo to GitHub**, and the Marketplace consumes the GitHub URL.
+
+1. **Marketplace** (ex-HACS) → ⋮ menu → **Custom repositories**.
 2. Add a **custom repository**:
-   - URL: `http://<GITEA_IP>:3000/cywa/llama-meter-ha.git` (note: the owner is **`cywa`**, spell it exactly)
+   - URL: `https://github.com/jonathancywa/llama-meter-ha` (GitHub owner: **`jonathancywa`**, spell it exactly)
    - Category: **Integration**.
-3. **Discover**, then **« Llama Meter »** → Download.
+3. **Add**, then **« Llama Meter »** → Download (version **1.0.0**, tag `v1.0.0`).
 4. **Restart Home Assistant.**
 5. *Settings → Devices & services → Add integration* → **Llama Meter**; the form is pre-filled: **host `<TOKMETER_IP>`**, **port `9101`**, **interval `60` s**. The integration tests `GET /metrics` (HTTP 200 expected) before accepting.
 
-Manual alternative: copy `custom_components/llama_meter/` into `/config/custom_components/`, restart, add the integration (same form).
+Manual alternative (still valid): copy `custom_components/llama_meter/` into `/config/custom_components/`, restart, add the integration (same form).
 
 ### 7.2 Exposed entities (6 sensors + 1 binary)
 
@@ -725,7 +727,7 @@ Any metric missing from the endpoint makes the entity **unavailable** (None), ne
 
 ### 7.3 Migration: remove the old `rest:` sensors
 
-If `configuration.yaml` still contains the `rest:` block deployed on 15/12 (sensors « Argent économisé (LLM local) » and « Jetons LLM (total) », resource `http://<TOKMETER_IP>:9101/metrics`, scan 60 s, `value_template` with `select("search", "^llamacpp:...")`), **remove that block** then restart HA — the HACS integration takes over with the same data. Block to remove:
+If `configuration.yaml` still contains the `rest:` block deployed on 15/12 (sensors « Argent économisé (LLM local) » and « Jetons LLM (total) », resource `http://<TOKMETER_IP>:9101/metrics`, scan 60 s, `value_template` with `select("search", "^llamacpp:...")`), **remove that block** then restart HA — the Marketplace integration takes over with the same data. Block to remove:
 
 ```yaml
 # ===== À SUPPRIMER : anciens capteurs llama-tokmeter en rest: =====
@@ -766,7 +768,7 @@ Repos created (all **public**, anonymous HTTP clone verified — code 200 on `/i
 | Repo | Clone URL | Role |
 |---|---|---|
 | `cywa/llama-monitoring` | `http://<GITEA_IP>:3000/cywa/llama-monitoring.git` | this documentation + monitoring code repo (meter, prometheus, grafana, backfill, templates) |
-| `cywa/llama-meter-ha` | `http://<GITEA_IP>:3000/cywa/llama-meter-ha.git` | Home Assistant `llama_meter` integration (§7) — consumed by HACS |
+| `cywa/llama-meter-ha` | `http://<GITEA_IP>:3000/cywa/llama-meter-ha.git` | Home Assistant `llama_meter` integration (§7) — self-hosted source, **GitHub mirror** `https://github.com/jonathancywa/llama-meter-ha` (URL consumed by the Marketplace, §7.1); release tagged **`v1.0.0`** |
 
 ### 8.2 Documented deviations from « standard Gitea »
 
@@ -776,7 +778,7 @@ Repos created (all **public**, anonymous HTTP clone verified — code 200 on `/i
 
 ### 8.3 Update flow
 
-- **HA repo**: `git push` to Gitea → in HA, HACS → **Llama Meter** → **« Upgrade »** (HACS re-reads the repo and offers the new version). That's all.
+- **HA repo**: commit + `git push` to Gitea → replication to the GitHub mirror `https://github.com/jonathancywa/llama-meter-ha` (Gitea-side push-mirror or documented dual-push — either mechanism keeps the mirror up to date) → in HA, Marketplace → **Llama Meter** → **« Upgrade »** (the Marketplace re-reads the GitHub repo and offers the new version). For a new release: `git tag vX.Y.Z && git push --tags` (the current release is **`v1.0.0`**). That's all.
 - **This repo (`llama-monitoring`)**: no remote configured for now; future push: `git remote add origin http://<GITEA_IP>:3000/cywa/llama-monitoring.git && git push -u origin main`.
 - Management template: **`my-Gitea.xml`** (§6.7) — any recreation goes through the Unraid UI.
 
