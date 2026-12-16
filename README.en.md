@@ -1,10 +1,10 @@
 # llama.cpp monitoring on « tower » — permanent token counters, Prometheus, Grafana and Home Assistant
 
-**Document written on 15 December 2026, updated on 16 December 2026** (meter.py v4 + GPU payback, local Gitea server, Home Assistant `llama_meter` integration via HACS, Unraid templates). All data was re-checked live on *tower* (Unraid server, `<TOWER_LAN_IP>`) on 14–16/12/2026 (UTC): scripts, configurations, containers (`docker inspect`) and live metrics. Metrics snapshot: **2026-12-16T00:22:09Z**.
+**Document written on 15 December 2026, updated on 16 December 2026** (meter.py v4 + GPU payback, local Gitea server, Home Assistant `llama_meter` integration via the Home Assistant Marketplace (GitHub mirror), Unraid templates). All data was re-checked live on *tower* (Unraid server, `<TOWER_LAN_IP>`) on 14–16/12/2026 (UTC): scripts, configurations, containers (`docker inspect`) and live metrics. Metrics snapshot: **2026-12-16T00:22:09Z**.
 
 ## 1. Executive summary
 
-llama.cpp's native counters (`llamacpp:*_total`) are reset to zero on **every container restart**: they cannot serve as a « lifetime » total. The project therefore installs a tiny persistent counter, **llama-tokmeter** (`meter.py`, Python stdlib only, **v4 since 15/12/2026**), which accumulates deltas in a state file and re-exposes counters that **never reset**, including an **« money saved » amount in euros** (avoided API equivalent) and, since v4, **two GPU payback gauges** (`llamacpp:gpu_payback_days_24h` / `_7d`: how many days of savings it takes to amortize the GPU card). Prometheus scrapes everything every 5 s, Grafana displays the permanent curves and the money panel, and Home Assistant shows it all through the **custom `llama_meter` integration** (v1.0.0, installed via HACS from the **local Gitea server** `http://<GITEA_IP>:3000` — §7, §8), which replaces the old `rest:` sensors. Everything lives on tower's macvlan Docker network `br1.5` (DMZ `<DMZ_SUBNET>/24`), **with no published ports at all** — a verified Docker constraint, not a comfort choice (§2.2). Every container is now managed by an **Unraid template** (standing rule, §6.7).
+llama.cpp's native counters (`llamacpp:*_total`) are reset to zero on **every container restart**: they cannot serve as a « lifetime » total. The project therefore installs a tiny persistent counter, **llama-tokmeter** (`meter.py`, Python stdlib only, **v4 since 15/12/2026**), which accumulates deltas in a state file and re-exposes counters that **never reset**, including an **« money saved » amount in euros** (avoided API equivalent) and, since v4, **two GPU payback gauges** (`llamacpp:gpu_payback_days_24h` / `_7d`: how many days of savings it takes to amortize the GPU card). Prometheus scrapes everything every 5 s, Grafana displays the permanent curves and the money panel, and Home Assistant shows it all through the **custom `llama_meter` integration** (v1.0.0, installed via the **Home Assistant Marketplace** from the **GitHub mirror** `https://github.com/jonathancywa/llama-meter-ha` — the working source being the **local Gitea server** `http://<GITEA_IP>:3000`, auto-mirrored to GitHub — §7, §8), which replaces the old `rest:` sensors. Everything lives on tower's macvlan Docker network `br1.5` (DMZ `<DMZ_SUBNET>/24`), **with no published ports at all** — a verified Docker constraint, not a comfort choice (§2.2). Every container is now managed by an **Unraid template** (standing rule, §6.7).
 
 ---
 
@@ -41,7 +41,7 @@ llama.cpp's native counters (`llamacpp:*_total`) are reset to zero on **every co
 │                                                                              │
 │  ┌────────────────────────────────────────────────────────────────────────┐  │
 │  │ Gitea 28.4.0 — <GITEA_IP>:3000 — local git server (HTTP + SSH)        │  │
-│  │ public repos : cywa/llama-monitoring, cywa/llama-meter-ha (HACS)       │  │
+│  │ public repos : cywa/llama-monitoring, cywa/llama-meter-ha (→GitHub)    │  │
 │  └────────────────────────────────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────────────┘
                  ▲
@@ -49,7 +49,7 @@ llama.cpp's native counters (`llamacpp:*_total`) are reset to zero on **every co
 ┌────────────────┴───────────────────────────────┐
 │ Home Assistant (Raspberry Pi, elsewhere on     │
 │ the LAN) — custom « llama_meter » integration  │
-│ (HACS ← Gitea), DIRECT scrape of the meter:    │
+│ (Marketplace ← GitHub), DIRECT scrape of meter │
 │ http://<TOKMETER_IP>:9101/metrics (scan 60 s)    │
 └────────────────────────────────────────────────┘
 ```
@@ -65,7 +65,7 @@ Host: **tower**, Unraid, LAN IP **<TOWER_LAN_IP>**, root SSH access with the wor
 | Time-series database | `Prometheus` | `prom/prometheus` (**v3.17.0**) | **<PROMETHEUS_IP>:9090** | scrape 5 s, retention 120 d / 30 GB |
 | Dashboards | `Grafana` | `grafana/grafana:latest` (**13.4.0**) | **<GRAFANA_IP>:3000** | dashboard « llama.cpp - Tower LLM » |
 | Local git server | `gitea` | `gitea/gitea:latest` (**28.4.0**) | **<GITEA_IP>:3000** | HTTP/SSH git repos — `cywa/llama-monitoring`, `cywa/llama-meter-ha` (public, §8) |
-| Home Assistant | (Raspberry Pi, LAN) | — | Pi's LAN IP | `llama_meter` integration (HACS) toward the meter |
+| Home Assistant | (Raspberry Pi, LAN) | — | Pi's LAN IP | `llama_meter` integration (Marketplace ← GitHub mirror) toward the meter |
 | *(reference)* reverse proxy | `swag` | `lscr.io/linuxserver/swag` | <SWAG_IP> | **out of scope**; does **not** proxy Grafana |
 
 Useful URLs:
@@ -77,6 +77,7 @@ Useful URLs:
 | Prometheus (API/UI) | `http://<PROMETHEUS_IP>:9090` |
 | Grafana | `http://<GRAFANA_IP>:3000` (dashboard: « Tower Monitoring » menu) |
 | Gitea (local git) | `http://<GITEA_IP>:3000` (anonymous clones: `http://<GITEA_IP>:3000/cywa/<repo>.git`) |
+| GitHub mirror (Marketplace install) | `https://github.com/jonathancywa/llama-meter-ha` (automatic replica of the Gitea repo — §7, §8) |
 
 **Key fact — port publishing is impossible on macvlan.** On this Docker Engine (29.8.2), the `-p` option is **silently ignored** as soon as a container is attached to a macvlan network. The six experiments run on 12/14 (run4) confirm it: on bridge alone, `-p <TOWER_LAN_IP>:9101:9101` works (ESTABLISHED connection, iptables DNAT rule present); as soon as `br1.5` is attached (in any order), `Ports` stays `null`. Direct verification: **all five containers above have `Ports={}`** in `docker inspect`. Consequence: all services live on their DMZ IPs, with no host port mapping. Access from the LAN works via **LAN → DMZ routing** (confirmed by the user; this is also why the relay was removed, §4).
 
@@ -186,9 +187,9 @@ Tariffs: input €0.0595/M, cached €0.0108/M, output €0.3567/M. This express
 ### 3.5 Home Assistant
 
 - Home Assistant runs on a **Raspberry Pi**, elsewhere on the LAN. LAN → `<DMZ_SUBNET>/24` routing exists (confirmed by the user), so the Pi scrapes the meter **directly**, without relay or proxy.
-- **Key limitation (2026)**: the Home Assistant **built-in** `prometheus:` integration is **export-only** — it *pushes* HA states **toward** Prometheus; it cannot *import* metrics from a bare exporter. First answer: **`rest:`** sensors (built-in, inbound direction). Final answer: the **custom `llama_meter` integration** (§7), installed via HACS from the local Gitea (§8), which replaces the `rest:` sensors — same data, no YAML, 7 entities (6 sensors + 1 binary) including GPU payback.
-- Documented alternative (not retained): the HACS integration **« Prometheus Sensors »** (alessandroste/prometheus-sensors), PromQL-based — but it requires a full Prometheus API (e.g. `http://<PROMETHEUS_IP>:9090`), not our simple exporter.
-- HACS installation, entities and migration from `rest:`: §7.
+- **Key limitation (2026)**: the Home Assistant **built-in** `prometheus:` integration is **export-only** — it *pushes* HA states **toward** Prometheus; it cannot *import* metrics from a bare exporter. First answer: **`rest:`** sensors (built-in, inbound direction). Final answer: the **custom `llama_meter` integration** (§7), installed via the **Home Assistant Marketplace** from the **GitHub mirror** `https://github.com/jonathancywa/llama-meter-ha` (working source: the local Gitea §8, auto-mirrored — §7), which replaces the `rest:` sensors — same data, no YAML, 7 entities (6 sensors + 1 binary) including GPU payback.
+- Documented alternative (not retained): the **« Prometheus Sensors »** integration (alessandroste/prometheus-sensors, Marketplace — ex-HACS), PromQL-based — but it requires a full Prometheus API (e.g. `http://<PROMETHEUS_IP>:9090`), not our simple exporter.
+- Marketplace installation, entities and migration from `rest:`: §7.
 
 ### 3.6 meter.py v4 & GPU payback
 
@@ -241,8 +242,8 @@ Since 2026-12-16 the repository carries a Gitea Actions pipeline (`.gitea/workfl
 | **2026-12-14 22:58Z** | **Relay removed**: the user confirms their LAN reaches **directly** `<DMZ_SUBNET>/24`. The relay became useless. Rollback executed: `docker rm -f llama-tokmeter-relay` + `docker rmi alpine/socat:latest`; closure verified (no more listener on 9101 on the LAN side, meter and Prometheus scrape intact). |
 | **2026-12-15** | Home Assistant integration finalized as a first approach (direct `rest:` sensors; see §7 for the replacing version). Writing of this documentation. |
 | **2026-12-15 ~23:2x–23:5xZ** | **meter.py v4** (input/output aliases + `gpu_payback_days_24h`/`_7d` gauges, §3.6): backups `meter.py.v3.bak` + dated state backup. Container **recreated twice** during deployment (last start **23:35:40Z**) — **counters verified continuous** (permanent totals never went backwards). Prometheus already scrapes the new metrics (end-to-end verified). |
-| **2026-12-15 22:42:18Z** | **gitea** container deployed (§8): `gitea/gitea:latest` (**28.4.0**), <GITEA_IP>:3000 on br1.5, data `/mnt/user/appdata/gitea`, admin user `cywa`. Public repos `cywa/llama-monitoring` and `cywa/llama-meter-ha` created — anonymous HTTP clone verified (HACS-ready). Template `my-Gitea.xml`. |
-| **2026-12-15/16** | **HA integration `llama_meter` v1.0.0** (§7): developed, translated (FR/EN), pushed to Gitea, installed via HACS; replaces the `rest:` sensors. Unraid templates updated/created: `my-llama-Tokmeter.xml` (GPU_COST_EUR, PROMETHEUS_URL, log-opt), `my-Gitea.xml`, `my-fwupd-arc.xml`, `my-xestrata-lab.xml` (§6.7). |
+| **2026-12-15 22:42:18Z** | **gitea** container deployed (§8): `gitea/gitea:latest` (**28.4.0**), <GITEA_IP>:3000 on br1.5, data `/mnt/user/appdata/gitea`, admin user `cywa`. Public repos `cywa/llama-monitoring` and `cywa/llama-meter-ha` created — anonymous HTTP clone verified (working source; the HA install would later go through the GitHub mirror, §7). Template `my-Gitea.xml`. |
+| **2026-12-15/16** | **HA integration `llama_meter` v1.0.0** (§7): developed, translated (FR/EN), pushed to Gitea (working source), replicated to the GitHub mirror `https://github.com/jonathancywa/llama-meter-ha`, installed via the Home Assistant **Marketplace** (HA 2026.11+, ex-HACS — GitHub repos only, §7); replaces the `rest:` sensors. Unraid templates updated/created: `my-llama-Tokmeter.xml` (GPU_COST_EUR, PROMETHEUS_URL, log-opt), `my-Gitea.xml`, `my-fwupd-arc.xml`, `my-xestrata-lab.xml` (§6.7). |
 | **2026-12-16 00:22:09Z** | Documentation snapshot (§9.6): money **€1.1269**, 24 h payback **1,262.76 d**, 7 d **−1**. Update of this documentation (v4, Gitea, HA, templates). |
 
 **The LAN relay (history).** Created on 14/12 22:53:48Z because run4 had just proven that no `-p` port publishing is possible for a macvlan container. Exact command used:
@@ -794,7 +795,7 @@ Repos created (all **public**, anonymous HTTP clone verified — code 200 on `/i
 ### 8.2 Documented deviations from « standard Gitea »
 
 1. **UID 1000 mandatory**: recent Gitea images **refuse to run as root** — the container runs with `USER_UID=1000` / `USER_GID=1000`, and the host directory `/mnt/user/appdata/gitea` must belong to UID/GID 1000.
-2. **`REQUIRE_SIGNIN_VIEW=false`**: must **stay false** — at `true`, Gitea returns 401 on anonymous HTTP clones, which **breaks HACS** (which clones without credentials). That is the accepted trade-off of public repos on a DMZ reachable from the LAN.
+2. **`REQUIRE_SIGNIN_VIEW=false`**: must **stay false** — at `true`, Gitea returns 401 on anonymous HTTP clones, which **breaks anonymous clones** — the working source must stay cloneable without credentials (the HA install itself goes through the GitHub mirror and the Marketplace, §7). That is the accepted trade-off of public repos on a DMZ reachable from the LAN.
 3. **Registration disabled** (`DISABLE_REGISTRATION=true`): users are created by the admin only.
 
 ### 8.3 Update flow
