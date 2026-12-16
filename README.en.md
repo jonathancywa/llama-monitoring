@@ -21,7 +21,7 @@ llama.cpp's native counters (`llamacpp:*_total`) are reset to zero on **every co
 │                                                                              │
 │  ┌──────────────────────┐  /metrics (raw counters)     ┌────────────────────┐ │
 │  │ llama.cpp-glm        │ ──────────────────────────▶ │ llama-tokmeter     │ │
-│  │ <LLAMACPP_IP>:8080     │      poll every 30 s        │ <TOKMETER_IP>:9101   │ │
+│  │ <LLAMACPP_IP>:8080     │      poll every 5 s         │ <TOKMETER_IP>:9101   │ │
 │  │ Qwen4-35B-A3B Vulkan │                             │ meter.py v4        │ │
 │  │ --metrics            │                             │ state/state.json   │ │
 │  └──────────┬───────────┘                             └─────────┬──────────┘ │
@@ -110,7 +110,7 @@ Container `llama-tokmeter`: image `python:3.12-alpine`, IP **<TOKMETER_IP>** on 
 
 Lifecycle:
 
-1. **Poll**: every 30 s (`POLL_INTERVAL`), it scrapes `LLAMA_METRICS_URL` (default `http://<LLAMACPP_IP>:8080/metrics`) and reads the three raw counters.
+1. **Poll**: every 5 s (`POLL_INTERVAL`, default lowered from 30 s to 5 s in v5), it scrapes `LLAMA_METRICS_URL` (default `http://<LLAMACPP_IP>:8080/metrics`) and reads the three raw counters.
 2. **Delta/reset accumulation**: if the raw counter increased, `delta = new - old`; if it went **backwards** (llama.cpp restart), `delta = new` (the counter restarted from zero, so its new value *is* the delta). The permanent totals **never decrease** (defensive `max`).
 3. **Persistence**: `state/state.json` written **atomically** after every change (`.tmp` file + `fsync` + `os.replace`) — survives container restarts, recreations and host reboots. A flush also happens on **SIGTERM/SIGINT** (graceful stop).
 4. **One-shot seeding**: on the very first start (no state file), the permanent totals are seeded from Prometheus: `sum(increase(<metric>[120d]))` per metric, with `permanent = max(seed, raw value)`; if Prometheus is unreachable, fall back to the raw value. `SEED_RANGE` is configurable (default `120d`).
@@ -142,7 +142,7 @@ Behavior details:
 - **Graceful degradation**: if llama.cpp stops exposing `prompt_tokens_cached_total`, the cached totals are **frozen** (a WARN is logged once), prompt/predicted continue, `up` stays 1.
 - **v3**: the derived metrics (money, all_tokens) are computed **at render time** from the **rounded, exposed** values of the three counters — a consumer can therefore re-verify them exactly (`all_tokens` = exact sum of the three; money bit-identical to the Prometheus expression, measured gap `0.000e+00`).
 - **v4 (15/12/2026)**: input/output aliases + **GPU payback gauges** (§3.6), recomputed in the background every 60 s by a dedicated thread (`payback_loop`) querying the Prometheus API (`PROMETHEUS_URL`, default `http://<PROMETHEUS_IP>:9090`); the `/metrics` handler only **reads cached values** — a scrape can never wait on Prometheus nor crash. GPU cost: `GPU_COST_EUR` (default **600**). Backups: `meter.py.v1.bak`, `meter.py.v2.bak`, `meter.py.v3.bak`.
-- **v5 (16/12/2026)**: **live server state** (`llamacpp:server_state`: 0 idle / 1 prompt processing / 2 generating / −1 unknown), derived from `llamacpp:requests_processing` plus the inter-poll deltas of `prompt_tokens_total` and `n_decode_total` (live measurements on 16/12: the llama.cpp throughput gauges stay at 0 for a whole request and `tokens_predicted_total` only moves when the request completes — both unused); **rolling 3-day averages** (`avg_tokens_per_day_3d`, `avg_money_eur_per_day_3d`, window configurable via `AVG_WINDOW`, default `3d`, recomputed every 5 min by `average_loop` from the Prometheus history of the permanent counters — under-report until the window is fully filled); **cache hit ratio** (`cache_hit_ratio` = cached / (prompt + cached) over the permanent totals — the raw cached total has existed since v2 as `prompt_tokens_cached_permanent_total`). Validated live on 2026-12-16 (1→2→0 transitions observed during a real request).
+- **v5 (16/12/2026)**: **live server state** (`llamacpp:server_state`: 0 idle / 1 prompt processing / 2 generating / −1 unknown), derived from `llamacpp:requests_processing` plus the inter-poll deltas of `prompt_tokens_total` and `n_decode_total` (live measurements on 16/12: the llama.cpp throughput gauges stay at 0 for a whole request and `tokens_predicted_total` only moves when the request completes — both unused); **rolling 3-day averages** (`avg_tokens_per_day_3d`, `avg_money_eur_per_day_3d`, window configurable via `AVG_WINDOW`, default `3d`, recomputed every 5 min by `average_loop` from the Prometheus history of the permanent counters — under-report until the window is fully filled); **cache hit ratio** (`cache_hit_ratio` = cached / (prompt + cached) over the permanent totals — the raw cached total has existed since v2 as `prompt_tokens_cached_permanent_total`). Validated live on 2026-12-16 (1→2→0 transitions observed during a real request). The default poll interval drops from 30 s to **5 s** (more responsive `server_state`) ; disk/log footprint stays small: `state.json` is only rewritten when a permanent total actually changed (existing behaviour) and the « totals updated » log is throttled to **1 line / 60 s** (`LOG_MIN_INTERVAL`), while a llama.cpp counter restart is always logged immediately.
 - Clock: every log line is prefixed with a local ISO timestamp; totals are logged on every update, with the mention « (llama.cpp counter restarted) » when a reset is detected.
 
 ### 3.2 Prometheus
@@ -669,7 +669,7 @@ USER_SCHEMA = vol.Schema(
 )
 ```
 
-The 7 known metrics are fixed in `const.py` (`ALL_METRICS`): `money_saved_eur_total`, `all_tokens_permanent_total`, `input_tokens_permanent_total`, `output_tokens_permanent_total`, `gpu_payback_days_24h`, `gpu_payback_days_7d`, `tokmeter_up`. Manifest: `version 1.0.0`, `config_flow: true`, `iot_class: local_polling`, no external dependencies.
+The 11 known metrics are fixed in `const.py` (`ALL_METRICS`): `money_saved_eur_total`, `all_tokens_permanent_total`, `input_tokens_permanent_total`, `output_tokens_permanent_total`, `gpu_payback_days_24h`, `gpu_payback_days_7d`, `server_state`, `avg_tokens_per_day_3d`, `avg_money_eur_per_day_3d`, `cache_hit_ratio`, `tokmeter_up` ; two metrics derived locally (EUR/CHF rate, money in CHF) are added on the entity side. Manifest: `version 1.2.0`, `config_flow: true`, `iot_class: local_polling`, no external dependencies.
 
 ### 6.10 Gitea — docker run command (equivalent of the `my-Gitea.xml` template)
 
@@ -714,18 +714,24 @@ Since Home Assistant **2026.11**, HACS becomes the **Home Assistant Marketplace*
 
 Manual alternative (still valid): copy `custom_components/llama_meter/` into `/config/custom_components/`, restart, add the integration (same form).
 
-### 7.2 Exposed entities (6 sensors + 1 binary)
+### 7.2 Exposed entities (12 sensors + 1 binary)
 
 A single « Llama Meter » device groups:
 
 | Entity | Source metric | Unit / class | Notes |
 |---|---|---|---|
 | Money saved (local LLM) | `llamacpp:money_saved_eur_total` | € (`monetary`), `total_increasing` | 3 decimals |
+| Money saved (CHF) | derived: money EUR × EUR/CHF rate | CHF, `total_increasing` | 3 decimals (integration ≥ 1.1.0) |
+| EUR/CHF rate | public API (Frankfurter, er-api fallback) | ratio, `measurement` | refreshed every 12 h (integration ≥ 1.1.0) |
 | LLM tokens (total) | `llamacpp:all_tokens_permanent_total` | tokens, `total_increasing` | |
 | LLM tokens (input) | `llamacpp:input_tokens_permanent_total` | tokens, `total_increasing` | meter **v4** required |
 | LLM tokens (output) | `llamacpp:output_tokens_permanent_total` | tokens, `total_increasing` | meter **v4** required |
 | GPU payback (24 h) | `llamacpp:gpu_payback_days_24h` | days, `measurement` | value **−1 → entity unavailable** (normal, §3.6) |
 | GPU payback (7 d) | `llamacpp:gpu_payback_days_7d` | days, `measurement` | same; stays −1 while Prometheus history < 7 d |
+| LLM server state | `llamacpp:server_state` | 0/1/2, `measurement` | 0 = idle, 1 = prompt processing, 2 = generating; **−1 → unavailable** ; meter **v5** required |
+| LLM tokens / day (3 d) | `llamacpp:avg_tokens_per_day_3d` | tok/day, `measurement` | **−1 → unavailable** ; meter **v5** required |
+| Money saved / day (3 d) | `llamacpp:avg_money_eur_per_day_3d` | €/day, `measurement` | **−1 → unavailable** ; meter **v5** required |
+| Prompt cache hit ratio | `llamacpp:cache_hit_ratio` | ratio 0..1, `measurement` | 0.967 = 96.7 % ; **−1 → unavailable** ; meter **v5** required |
 | Tokmeter online (binary sensor) | `llamacpp:tokmeter_up` | connectivity | `on` if value = 1 |
 
 Any metric missing from the endpoint makes the entity **unavailable** (None), never an error. Display names are defined in `custom_components/llama_meter/translations/` (FR and EN).

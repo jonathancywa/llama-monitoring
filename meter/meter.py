@@ -26,6 +26,13 @@ directly without doing the division themselves. The permanent cached token
 total (llamacpp:prompt_tokens_cached_permanent_total) has been exposed since
 meter v2 and is unchanged.
 
+v5 also lowers the default poll interval from 30 s to 5 s (server_state and
+the token deltas become much more responsive). Disk/log footprint stays
+small: state.json is only rewritten when a permanent total actually changed
+(existing behaviour), and the "totals updated" log line is throttled to at
+most one line per LOG_MIN_INTERVAL seconds (60 s), except on a detected
+llama.cpp counter restart which is logged immediately.
+
 Python 3 stdlib only.
 """
 
@@ -41,7 +48,9 @@ import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "30"))
+# v5 (2026-12-16): default lowered from 30 s to 5 s for a more responsive
+# server_state gauge; state.json is still only written when a total changes.
+POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "5"))
 LLAMA_METRICS_URL = os.environ.get(
     "LLAMA_METRICS_URL", "http://<LLAMACPP_IP>:8080/metrics"
 )
@@ -77,6 +86,10 @@ REQUESTS_PROCESSING_METRIC = "llamacpp:requests_processing"
 N_DECODE_METRIC = "llamacpp:n_decode_total"
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
 AVG_REFRESH = 300.0  # recompute the 3-day averages at most every 5 min
+# Minimum delay between two "totals updated" log lines (v5): with the 5 s
+# poll, an active server would otherwise log a line every poll; a detected
+# llama.cpp counter restart is always logged immediately.
+LOG_MIN_INTERVAL = 60.0
 
 # Tariffs (EUR per million tokens), env-configurable. v3 (2026-12-14).
 PRICES_PROMPT_PER_MTOK = float(os.environ.get("PRICES_PROMPT_PER_MTOK", "0.0595"))
@@ -128,6 +141,8 @@ server_state = -1.0
 # successful poll, used to compute the per-poll deltas that distinguish
 # prompt processing from generation. None until the first successful poll.
 prev_poll = None
+# Timestamp of the last "totals updated" log line (v5 log throttling).
+last_totals_log = 0.0
 # 3-day averages (v5): cached values recomputed by average_loop; -1 =
 # unknown (query failed). Like the payback gauges, the handler only reads
 # them so a slow Prometheus can never stall a scrape.
@@ -324,6 +339,7 @@ def seed_from_prom(raw_prompt, raw_pred, raw_cached=None):
 
 def poll_once():
     global up, cached_seed_needed, cached_missing_logged, server_state, prev_poll
+    global last_totals_log
     try:
         body = fetch(LLAMA_METRICS_URL)
         raw_p = parse_counter(body, PROMPT_METRIC)
@@ -438,9 +454,14 @@ def poll_once():
                        fmt(seed_c) if seed_c is not None else "n/a",
                        fmt(perm_c)))
             save_state_locked()
-            suffix = " (llama.cpp counter restarted)" if restarted else ""
-            log("totals updated%s: prompt=%s predicted=%s cached=%s"
-                % (suffix, fmt(perm_p), fmt(perm_d), fmt(perm_c)))
+            # Log throttling (v5): at most one "totals updated" line per
+            # LOG_MIN_INTERVAL seconds; restarts are always logged.
+            now = time.time()
+            if restarted or now - last_totals_log >= LOG_MIN_INTERVAL:
+                last_totals_log = now
+                suffix = " (llama.cpp counter restarted)" if restarted else ""
+                log("totals updated%s: prompt=%s predicted=%s cached=%s"
+                    % (suffix, fmt(perm_p), fmt(perm_d), fmt(perm_c)))
 
 
 def poll_loop():
