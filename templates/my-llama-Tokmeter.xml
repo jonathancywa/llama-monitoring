@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>llama-tokmeter</Name>
+  <Repository>python:3.12-alpine</Repository>
+  <Registry>https://hub.docker.com/_/python</Registry>
+  <Network>br1.5</Network>
+  <ExtraNetworks/>
+  <MyIP><TOKMETER_IP></MyIP>
+  <MyMAC>3a:5e:f9:1d:16:69</MyMAC>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support/>
+  <Project/>
+  <ReadMe/>
+  <Overview>Permanent token counter ("tokmeter") for llama.cpp: polls the llama.cpp server's /metrics endpoint, accumulates counter deltas across llama.cpp restarts into /state/state.json, and re-exposes never-resetting totals on :9101 - the three permanent counters plus derived llamacpp:money_saved_eur_total and llamacpp:all_tokens_permanent_total. Scraped by Prometheus (job llama-tokmeter, instance tower-llamacpp). Docs: /mnt/user/appdata/llama-tokmeter/README.md</Overview>
+  <Category>Network:Management Tools:</Category>
+  <WebUI>http://<TOKMETER_IP>:9101/metrics</WebUI>
+  <TemplateURL/>
+  <Icon>https://user-images.githubusercontent.com/1991296/230134379-7181e485-c521-4d23-a0d6-f7b3b61ba524.png</Icon>
+  <ExtraParams>--log-opt max-size=50m --log-opt max-file=1</ExtraParams>
+  <PostArgs>python /meter.py</PostArgs>
+  <CPUset/>
+  <Memory/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="llama.cpp metrics URL" Target="LLAMA_METRICS_URL" Default="http://<LLAMACPP_IP>:8080/metrics" Mode="" Description="llama.cpp server /metrics endpoint to poll (tower-llamacpp)" Type="Variable" Display="always" Required="true" Mask="false">http://<LLAMACPP_IP>:8080/metrics</Config>
+  <Config Name="Prometheus URL" Target="PROM_URL" Default="http://<PROMETHEUS_IP>:9090" Mode="" Description="Prometheus API, used only for one-time seeding of permanent totals" Type="Variable" Display="always" Required="true" Mask="false">http://<PROMETHEUS_IP>:9090</Config>
+  <Config Name="State directory" Target="STATE_DIR" Default="/state" Mode="" Description="Container path of the persistent state directory (state.json)" Type="Variable" Display="advanced" Required="true" Mask="false">/state</Config>
+  <Config Name="HTTP listen port" Target="PORT" Default="9101" Mode="" Description="In-container port the meter serves /metrics on" Type="Variable" Display="advanced" Required="true" Mask="false">9101</Config>
+  <Config Name="Tariff: prompt EUR/Mtok" Target="PRICES_PROMPT_PER_MTOK" Default="0.0595" Mode="" Description="EUR per million uncached prompt tokens (equals meter.py v3 built-in default)" Type="Variable" Display="advanced" Required="false" Mask="false">0.0595</Config>
+  <Config Name="Tariff: cached prompt EUR/Mtok" Target="PRICES_CACHED_PER_MTOK" Default="0.0108" Mode="" Description="EUR per million cached prompt tokens" Type="Variable" Display="advanced" Required="false" Mask="false">0.0108</Config>
+  <Config Name="Tariff: output EUR/Mtok" Target="PRICES_OUTPUT_PER_MTOK" Default="0.3567" Mode="" Description="EUR per million generated (output) tokens" Type="Variable" Display="advanced" Required="false" Mask="false">0.3567</Config>
+  <Config Name="GPU cost EUR" Target="GPU_COST_EUR" Default="600" Mode="" Description="GPU cost in EUR used by the llamacpp:gpu_payback_days_24h / _7d gauges (meter v4)" Type="Variable" Display="advanced" Required="false" Mask="false">600</Config>
+  <Config Name="Prometheus URL (payback)" Target="PROMETHEUS_URL" Default="http://<PROMETHEUS_IP>:9090" Mode="" Description="Prometheus API queried for historical llamacpp:money_saved_eur_total values to compute the GPU payback gauges; recomputed at most every 60 s, -1 on error/empty result (meter v4)" Type="Variable" Display="advanced" Required="false" Mask="false">http://<PROMETHEUS_IP>:9090</Config>
+  <Config Name="Meter script (read-only)" Target="/meter.py" Default="/mnt/user/appdata/llama-tokmeter/meter.py" Mode="ro" Description="meter.py, bind-mounted read-only (Prometheus 2.x text exposition; edit on host then recreate/restart container)" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/llama-tokmeter/meter.py</Config>
+  <Config Name="State" Target="/state" Default="/mnt/user/appdata/llama-tokmeter/state" Mode="rw" Description="Persistent state directory (state.json - totals survive recreation; dated backups state.json.bak-* kept here)" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/llama-tokmeter/state</Config>
+  <TailscaleStateDir/>
+</Container>

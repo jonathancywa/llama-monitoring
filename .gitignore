@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# État local / temporaires — les fichiers d'état du meter ne vont jamais dans git
+state/
+*.tmp
+
+# OS / éditeurs
+.DS_Store
+*.swp

@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>gitea</Name>
+  <Repository>gitea/gitea:latest</Repository>
+  <Registry>https://hub.docker.com/r/gitea/gitea</Registry>
+  <Network>br1.5</Network>
+  <ExtraNetworks/>
+  <MyIP><GITEA_IP></MyIP>
+  <MyMAC>8e:b5:74:f4:06:48</MyMAC>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support/>
+  <Project>https://gitea.com/gitea/gitea</Project>
+  <ReadMe/>
+  <Overview>Self-hosted Gitea git server for the tower LAN. Serves HTTP git on port 3000 (macvlan br1.5, direct IP <GITEA_IP> - no port publishing, -p is ignored for macvlan on this Docker Engine) and SSH on port 22. Data persisted in /mnt/user/appdata/gitea (/data). Registration disabled. Anonymous read access is ON (required so HACS can clone public repos without credentials). Admin user: cywa. Repos: cywa/llama-meter-ha, cywa/llama-monitoring (both public, HTTP clones without credentials for HACS).</Overview>
+  <Category>Cloud:SelfHosted Productivity:</Category>
+  <WebUI>http://<GITEA_IP>:3000/</WebUI>
+  <TemplateURL/>
+  <Icon>https://avatars.githubusercontent.com/u/1392822?s=200</Icon>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <Memory/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/gitea" Mode="rw" Description="Gitea persistent data (database, repositories, config). Host dir must be owned by UID/GID 1000 (image refuses to run as root)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/gitea</Config>
+  <Config Name="Timezone file" Target="/etc/timezone" Default="/etc/timezone" Mode="ro" Description="Host timezone file, read-only" Type="Path" Display="advanced" Required="false" Mask="false">/etc/timezone</Config>
+  <Config Name="Localtime file" Target="/etc/localtime" Default="/etc/localtime" Mode="ro" Description="Host localtime file, read-only" Type="Path" Display="advanced" Required="false" Mask="false">/etc/localtime</Config>
+  <Config Name="User UID" Target="USER_UID" Default="1000" Mode="" Description="UID the git user runs as. Must NOT be 0: current gitea images refuse to run as root." Type="Variable" Display="always" Required="true" Mask="false">1000</Config>
+  <Config Name="User GID" Target="USER_GID" Default="1000" Mode="" Description="GID of the git user (must match ownership of the /data host directory)" Type="Variable" Display="always" Required="true" Mask="false">1000</Config>
+  <Config Name="Root URL" Target="GITEA__server__ROOT_URL" Default="http://<GITEA_IP>:3000/" Mode="" Description="Canonical URL Gitea builds clone/web links from" Type="Variable" Display="always" Required="true" Mask="false">http://<GITEA_IP>:3000/</Config>
+  <Config Name="Disable registration" Target="GITEA__service__DISABLE_REGISTRATION" Default="true" Mode="" Description="Disable self-registration (users are created by admin only)" Type="Variable" Display="always" Required="true" Mask="false">true</Config>
+  <Config Name="Require sign-in view" Target="GITEA__service__REQUIRE_SIGNIN_VIEW" Default="false" Mode="" Description="Require users to sign in to view anything. Must stay false: true blocks anonymous HTTP clones (401), breaking HACS pulls of the public repos." Type="Variable" Display="always" Required="true" Mask="false">false</Config>
+  <TailscaleStateDir/>
+</Container>
