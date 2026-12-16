@@ -30,7 +30,10 @@ jobs:
           BASE="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/archive"
           wget -q -O /tmp/src.tar.gz "${BASE}/${REF}.tar.gz"
           tar -xzf /tmp/src.tar.gz -C /tmp
-          SRC=$(find /tmp -maxdepth 1 -type d -name 'llama-monitoring-*' | head -1)
+          # Gitea >= 1.22 extrait les archives dans un repertoire « <repo> » SANS
+          # suffixe de ref (GitHub utilise « <repo>-<ref> ») : accepter les deux.
+          SRC=$(find /tmp -maxdepth 1 -type d -name 'llama-monitoring*' | head -1)
+          [ -n "${SRC}" ] || { echo "ERREUR: archive source introuvable dans /tmp"; ls -la /tmp; exit 1; }
           echo "source: ${SRC}"
           echo "SRC=${SRC}" >> "${GITHUB_ENV}"
 
