@@ -10,11 +10,28 @@ v4 (2026-12-15): adds derived input/output token aliases and two GPU payback
 gauges (llamacpp:gpu_payback_days_24h / _7d) computed from historical
 llamacpp:money_saved_eur_total values queried from Prometheus.
 
+v5 (2026-12-16): adds the live llama.cpp server state gauge
+(llamacpp:server_state: 0 idle, 1 prompt processing, 2 generating, -1
+unknown), derived from llamacpp:requests_processing plus the per-poll
+deltas of the prompt-token and n_decode counters (verified live: the
+llama.cpp throughput gauges can stay at 0 for a whole request and
+tokens_predicted_total only jumps when the request completes, while
+n_decode_total moves in real time during generation), two
+3-day average gauges (llamacpp:avg_tokens_per_day_3d and
+llamacpp:avg_money_eur_per_day_3d, computed from Prometheus history of the
+permanent counters), and a cache hit ratio gauge (llamacpp:cache_hit_ratio =
+cached / (uncached + cached) over the permanent totals) so consumers such as
+the Home Assistant llama_meter integration can display the cache hit rate
+directly without doing the division themselves. The permanent cached token
+total (llamacpp:prompt_tokens_cached_permanent_total) has been exposed since
+meter v2 and is unchanged.
+
 Python 3 stdlib only.
 """
 
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -48,6 +65,18 @@ INPUT_TOKENS_METRIC = "llamacpp:input_tokens_permanent_total"
 OUTPUT_TOKENS_METRIC = "llamacpp:output_tokens_permanent_total"
 PAYBACK_24H_METRIC = "llamacpp:gpu_payback_days_24h"
 PAYBACK_7D_METRIC = "llamacpp:gpu_payback_days_7d"
+# Live server state and 3-day averages / cache hit ratio added in meter v5
+# (2026-12-16).
+SERVER_STATE_METRIC = "llamacpp:server_state"
+AVG_TOKENS_3D_METRIC = "llamacpp:avg_tokens_per_day_3d"
+AVG_MONEY_3D_METRIC = "llamacpp:avg_money_eur_per_day_3d"
+CACHE_HIT_RATIO_METRIC = "llamacpp:cache_hit_ratio"
+# Raw llama.cpp gauges used to derive the server state (the requests gauge
+# is required — without it the state is -1; the decode counter is optional).
+REQUESTS_PROCESSING_METRIC = "llamacpp:requests_processing"
+N_DECODE_METRIC = "llamacpp:n_decode_total"
+AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
+AVG_REFRESH = 300.0  # recompute the 3-day averages at most every 5 min
 
 # Tariffs (EUR per million tokens), env-configurable. v3 (2026-12-14).
 PRICES_PROMPT_PER_MTOK = float(os.environ.get("PRICES_PROMPT_PER_MTOK", "0.0595"))
@@ -91,6 +120,20 @@ up = 1  # gauge: 1 if the poll loop's last poll succeeded, 0 otherwise
 payback_24h = -1.0
 payback_7d = -1.0
 payback_warned = False  # v3-style dedup: warn once per failure episode
+# Live server state (v5): 0 = idle, 1 = prompt processing, 2 = generating,
+# -1 = unknown (llama.cpp unreachable or the gauge is missing).
+# Updated by poll_once on every poll; the /metrics handler only reads it.
+server_state = -1.0
+# Raw (prompt, predicted, n_decode) counter values from the previous
+# successful poll, used to compute the per-poll deltas that distinguish
+# prompt processing from generation. None until the first successful poll.
+prev_poll = None
+# 3-day averages (v5): cached values recomputed by average_loop; -1 =
+# unknown (query failed). Like the payback gauges, the handler only reads
+# them so a slow Prometheus can never stall a scrape.
+avg_tokens_3d = -1.0
+avg_money_3d = -1.0
+avg_warned = False  # v3-style dedup: warn once per failure episode
 
 
 def log(msg):
@@ -119,6 +162,44 @@ def parse_counter(body, name):
     if value is None:
         raise ValueError("metric %r not found in body" % name)
     return value
+
+
+def parse_optional(body, name):
+    """Like parse_counter but returns None instead of raising (v5)."""
+    try:
+        return parse_counter(body, name)
+    except ValueError:
+        return None
+
+
+def derive_server_state(requests, d_prompt, d_decode, d_pred, prev_state):
+    """Derive the server_state gauge from raw counters (v5).
+
+    0 = idle (no request being processed), 1 = prompt processing, 2 =
+    generating; a missing requests_processing gauge yields -1 (unknown).
+    The deltas are measured between two consecutive polls on the raw
+    llama.cpp counters (verified live on 2026-12-16):
+    - prompt_tokens_total moves during prompt processing;
+    - n_decode_total moves in real time during generation (~1 decode step
+      per generated token);
+    - tokens_predicted_total only jumps when the request completes, so it
+      is used as a last-resort generation signal.
+    Prompt tokens win over decode steps (prompt evaluation also calls
+    llama_decode). While a request is in flight but nothing moved between
+    two polls (short phase, queueing), the last active state is kept,
+    defaulting to prompt processing.
+    """
+    if requests is None:
+        return -1.0
+    if requests <= 0:
+        return 0.0
+    if d_prompt > 0:
+        return 1.0
+    if d_decode > 0 or d_pred > 0:
+        return 2.0
+    if prev_state in (1.0, 2.0):
+        return prev_state
+    return 1.0
 
 
 def prom_query(expr):
@@ -242,7 +323,7 @@ def seed_from_prom(raw_prompt, raw_pred, raw_cached=None):
 
 
 def poll_once():
-    global up, cached_seed_needed, cached_missing_logged
+    global up, cached_seed_needed, cached_missing_logged, server_state, prev_poll
     try:
         body = fetch(LLAMA_METRICS_URL)
         raw_p = parse_counter(body, PROMPT_METRIC)
@@ -263,6 +344,29 @@ def poll_once():
             log("WARN: %s not found in llama.cpp /metrics body; cached totals "
                 "frozen until it reappears" % CACHED_METRIC)
             cached_missing_logged = True
+    # Live server state (v5): requests_processing plus the per-poll deltas
+    # of prompt_tokens_total and n_decode_total (and tokens_predicted_total
+    # as a fallback). If the requests gauge is missing the state goes to -1
+    # (unknown); when llama.cpp is unreachable the poll fails earlier and
+    # the last known state is kept. The llama.cpp throughput gauges are NOT
+    # used: verified live they can stay at 0 for an entire request.
+    raw_nd = parse_optional(body, N_DECODE_METRIC)
+    d_prompt = 0.0
+    d_pred = 0.0
+    d_decode = 0.0
+    if prev_poll is not None:
+        if raw_p >= prev_poll[0]:
+            d_prompt = raw_p - prev_poll[0]
+        if raw_d >= prev_poll[1]:
+            d_pred = raw_d - prev_poll[1]
+        if raw_nd is not None and raw_nd >= prev_poll[2]:
+            d_decode = raw_nd - prev_poll[2]
+    server_state = derive_server_state(
+        parse_optional(body, REQUESTS_PROCESSING_METRIC),
+        d_prompt, d_decode, d_pred, server_state,
+    )
+    prev_poll = (raw_p, raw_d, raw_nd if raw_nd is not None else
+                 (prev_poll[2] if prev_poll else 0.0))
     up = 1
     with LOCK:
         if not state["seeded"]:
@@ -422,6 +526,66 @@ def payback_loop():
         time.sleep(PAYBACK_REFRESH)
 
 
+def compute_averages():
+    """Refresh the 3-day average gauges (v5). Never raises.
+
+    avg_tokens_3d = increase(all_tokens_permanent_total[AVG_WINDOW]) / N
+    avg_money_3d  = increase(money_saved_eur_total[AVG_WINDOW]) / N
+    where N is the window length in days (3 by default, from AVG_WINDOW).
+    Both query the meter's OWN permanent counters in Prometheus, so the
+    averages stay correct across llama.cpp restarts. During the first days
+    after install (or after a Prometheus reset) the window is only partially
+    filled and the averages under-report until enough history exists.
+    A query error or empty result yields -1 for that gauge, warned once per
+    failure episode (v3-style dedup).
+    """
+    global avg_tokens_3d, avg_money_3d, avg_warned
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([dwm])", AVG_WINDOW)
+    if m:
+        days = float(m.group(1)) * {"d": 1.0, "w": 7.0, "m": 30.0}[m.group(2)]
+    else:
+        log("WARN: invalid AVG_WINDOW %r; falling back to 3d" % AVG_WINDOW)
+        days = 3.0
+    errors = []
+    v_tokens = None
+    v_money = None
+    try:
+        v_tokens = prom_query(
+            "sum(increase(%s[%s]))" % (ALL_TOKENS_METRIC, AVG_WINDOW)
+        ) / days
+    except Exception as exc:
+        errors.append("tokens: %r" % exc)
+    try:
+        v_money = prom_query(
+            "sum(increase(%s[%s]))" % (MONEY_METRIC, AVG_WINDOW)
+        ) / days
+    except Exception as exc:
+        errors.append("money: %r" % exc)
+    if errors:
+        if not avg_warned:
+            log("WARN: 3d average query failed (%s); reporting %s=%s and/or "
+                "%s=%s until it succeeds again"
+                % ("; ".join(errors), AVG_TOKENS_3D_METRIC, "-1",
+                   AVG_MONEY_3D_METRIC, "-1"))
+        avg_warned = True
+    elif avg_warned:
+        log("averages: prometheus queries recovered")
+        avg_warned = False
+    avg_tokens_3d = v_tokens if v_tokens is not None else -1.0
+    avg_money_3d = v_money if v_money is not None else -1.0
+
+
+def average_loop():
+    """Recompute the 3-day averages at most every AVG_REFRESH seconds (v5)."""
+    while True:
+        try:
+            compute_averages()
+        except Exception as exc:
+            # compute_averages handles its own errors; belt and braces.
+            log("average loop error (continuing): %r" % exc)
+        time.sleep(AVG_REFRESH)
+
+
 class MetricsHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -451,6 +615,12 @@ class MetricsHandler(BaseHTTPRequestHandler):
                 + di * PRICES_OUTPUT_PER_MTOK
             ) / 1000000.0
             all_tokens = pi + di + ci
+            # Server state (v5) and cache hit ratio (v5): read-only derivations.
+            st = server_state
+            input_total = pi + ci
+            cache_hit_ratio = ci / input_total if input_total > 0 else -1.0
+            at3 = avg_tokens_3d
+            am3 = avg_money_3d
         body = (
             "# HELP %s Cumulative prompt tokens since meter install "
             "(survives restarts)\n"
@@ -486,6 +656,25 @@ class MetricsHandler(BaseHTTPRequestHandler):
             "savings rate (-1 if unknown or non-positive)\n"
             "# TYPE %s gauge\n"
             "%s %r\n"
+            "# HELP %s Live llama.cpp server state: 0 = idle, 1 = prompt "
+            "processing, 2 = generating, -1 = unknown (last known value is "
+            "kept while llama.cpp is unreachable)\n"
+            "# TYPE %s gauge\n"
+            "%s %d\n"
+            "# HELP %s Average permanent tokens per day over the last %s "
+            "(all tokens: input + cached + output; -1 if unknown; under-reports "
+            "until the window is fully filled)\n"
+            "# TYPE %s gauge\n"
+            "%s %r\n"
+            "# HELP %s Average equivalent API cost avoided in EUR per day over "
+            "the last %s (-1 if unknown; under-reports until the window is "
+            "fully filled)\n"
+            "# TYPE %s gauge\n"
+            "%s %r\n"
+            "# HELP %s Prompt cache hit ratio over the permanent totals: "
+            "cached / (uncached + cached), 0..1 (-1 if no input tokens yet)\n"
+            "# TYPE %s gauge\n"
+            "%s %r\n"
             "# HELP llamacpp:tokmeter_up 1 if meter loop is healthy\n"
             "# TYPE llamacpp:tokmeter_up gauge\n"
             "llamacpp:tokmeter_up %d\n"
@@ -500,6 +689,14 @@ class MetricsHandler(BaseHTTPRequestHandler):
                OUTPUT_TOKENS_METRIC, fmt(d),
                PAYBACK_24H_METRIC, PAYBACK_24H_METRIC, PAYBACK_24H_METRIC, pb24,
                PAYBACK_7D_METRIC, PAYBACK_7D_METRIC, PAYBACK_7D_METRIC, pb7,
+               SERVER_STATE_METRIC, SERVER_STATE_METRIC, SERVER_STATE_METRIC,
+               int(st),
+               AVG_TOKENS_3D_METRIC, AVG_WINDOW, AVG_TOKENS_3D_METRIC,
+               AVG_TOKENS_3D_METRIC, at3,
+               AVG_MONEY_3D_METRIC, AVG_WINDOW, AVG_MONEY_3D_METRIC,
+               AVG_MONEY_3D_METRIC, am3,
+               CACHE_HIT_RATIO_METRIC, CACHE_HIT_RATIO_METRIC,
+               CACHE_HIT_RATIO_METRIC, cache_hit_ratio,
                u)
         ).encode("utf-8")
         self.send_response(200)
@@ -554,6 +751,8 @@ def main():
     t.start()
     tp = threading.Thread(target=payback_loop, name="payback-loop", daemon=True)
     tp.start()
+    ta = threading.Thread(target=average_loop, name="average-loop", daemon=True)
+    ta.start()
 
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), MetricsHandler)
     log("llama-tokmeter up: serving /metrics on 0.0.0.0:%d (poll interval %ss) "

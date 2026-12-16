@@ -129,6 +129,10 @@ Metrics exposed by the meter:
 | `llamacpp:output_tokens_permanent_total` | counter | clearer alias of `tokens_predicted_permanent_total` (v4, derived) |
 | `llamacpp:gpu_payback_days_24h` | gauge | days to amortize the GPU at the last-24-hours savings rate (**v4**, see §3.6; −1 = unknown/not profitable) |
 | `llamacpp:gpu_payback_days_7d` | gauge | same, 7-day average (**v4**, §3.6; −1 until enough history) |
+| `llamacpp:server_state` | gauge | live llama.cpp server state: 0 = idle, 1 = prompt processing, 2 = generating, −1 = unknown (**v5**) |
+| `llamacpp:avg_tokens_per_day_3d` | gauge | average permanent tokens per day over a rolling 3-day window (**v5**; −1 = unknown) |
+| `llamacpp:avg_money_eur_per_day_3d` | gauge | average EUR saved per day over a rolling 3-day window (**v5**; −1 = unknown) |
+| `llamacpp:cache_hit_ratio` | gauge | input-token cache hit rate = cached / (prompt + cached), 0..1 (**v5**; −1 if no input tokens yet) |
 | `llamacpp:tokmeter_up` | gauge | 1 if the last poll succeeded, 0 otherwise |
 
 Behavior details:
@@ -138,6 +142,7 @@ Behavior details:
 - **Graceful degradation**: if llama.cpp stops exposing `prompt_tokens_cached_total`, the cached totals are **frozen** (a WARN is logged once), prompt/predicted continue, `up` stays 1.
 - **v3**: the derived metrics (money, all_tokens) are computed **at render time** from the **rounded, exposed** values of the three counters — a consumer can therefore re-verify them exactly (`all_tokens` = exact sum of the three; money bit-identical to the Prometheus expression, measured gap `0.000e+00`).
 - **v4 (15/12/2026)**: input/output aliases + **GPU payback gauges** (§3.6), recomputed in the background every 60 s by a dedicated thread (`payback_loop`) querying the Prometheus API (`PROMETHEUS_URL`, default `http://<PROMETHEUS_IP>:9090`); the `/metrics` handler only **reads cached values** — a scrape can never wait on Prometheus nor crash. GPU cost: `GPU_COST_EUR` (default **600**). Backups: `meter.py.v1.bak`, `meter.py.v2.bak`, `meter.py.v3.bak`.
+- **v5 (16/12/2026)**: **live server state** (`llamacpp:server_state`: 0 idle / 1 prompt processing / 2 generating / −1 unknown), derived from `llamacpp:requests_processing` plus the inter-poll deltas of `prompt_tokens_total` and `n_decode_total` (live measurements on 16/12: the llama.cpp throughput gauges stay at 0 for a whole request and `tokens_predicted_total` only moves when the request completes — both unused); **rolling 3-day averages** (`avg_tokens_per_day_3d`, `avg_money_eur_per_day_3d`, window configurable via `AVG_WINDOW`, default `3d`, recomputed every 5 min by `average_loop` from the Prometheus history of the permanent counters — under-report until the window is fully filled); **cache hit ratio** (`cache_hit_ratio` = cached / (prompt + cached) over the permanent totals — the raw cached total has existed since v2 as `prompt_tokens_cached_permanent_total`). Validated live on 2026-12-16 (1→2→0 transitions observed during a real request).
 - Clock: every log line is prefixed with a local ISO timestamp; totals are logged on every update, with the mention « (llama.cpp counter restarted) » when a reset is detected.
 
 ### 3.2 Prometheus
