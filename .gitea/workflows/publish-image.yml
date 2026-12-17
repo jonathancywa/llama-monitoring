@@ -58,16 +58,17 @@ jobs:
             'location = "<REGISTRY_IP>:5000"' \
             'insecure = true' \
             > /etc/containers/registries.conf
-          # vfs : aucun montage, fonctionne dans un conteneur job non
-          # privilégié. Deux tags publiés : <tag> et latest.
-          buildah bud \
-            --storage-driver vfs \
+          # vfs : indispensable dans un conteneur job. Le drapeau est GLOBAL
+          # (avant le sous-commande) : bud et push doivent partager le même
+          # store — sinon « push : image not known » (push = driver par
+          # défaut ≠ vfs du build). Deux tags publiés : <tag> et latest.
+          buildah --storage-driver vfs bud \
             -f "${SRC}/meter/Dockerfile" \
             -t "<REGISTRY_IP>:5000/llama-tokmeter:${TAG}" \
             -t "<REGISTRY_IP>:5000/llama-tokmeter:latest" \
             "${SRC}/meter"
-          buildah push --tls-verify=false "<REGISTRY_IP>:5000/llama-tokmeter:${TAG}"
-          buildah push --tls-verify=false "<REGISTRY_IP>:5000/llama-tokmeter:latest"
+          buildah --storage-driver vfs push --tls-verify=false "<REGISTRY_IP>:5000/llama-tokmeter:${TAG}"
+          buildah --storage-driver vfs push --tls-verify=false "<REGISTRY_IP>:5000/llama-tokmeter:latest"
           # Vérification finale : le registre doit lister les deux tags.
           echo "=== tags du registre ==="
           curl -fsSL "http://<REGISTRY_IP>:5000/v2/llama-tokmeter/tags/list"
