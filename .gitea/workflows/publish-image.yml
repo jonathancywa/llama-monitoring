@@ -73,3 +73,48 @@ jobs:
           echo "=== tags du registre ==="
           curl -fsSL "http://<REGISTRY_IP>:5000/v2/llama-tokmeter/tags/list"
           echo
+
+  # ---------------------------------------------------------------------------
+  # Déploiement sur tower : juste après le push d'image, ssh vers la clé de
+  # déploiement (secret DEPLOY_SSH_KEY). La clé a une COMMANDE FORCÉE côté
+  # tower (authorized_keys : command="/boot/config/scripts/update-tokmeter.sh",
+  # restrict, aucun forwarding) : quelle que soit la commande envoyée par le
+  # workflow, seul le script de mise à jour s'exécute sur tower (vérification
+  # du digest registre vs conteneur, pull, recréation avec la config live,
+  # rollback de sécurité, vérification /metrics). Journal :
+  # /mnt/user/appdata/llama-tokmeter/update.log.
+  # Ne s'exécute que sur les tags v* (pas sur workflow_dispatch). Ignore le
+  # déploiement proprement (avec avertissement) si le secret est vide.
+  # ---------------------------------------------------------------------------
+  deploy:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-push
+    runs-on: ubuntu-latest
+    container:
+      # même image que build-push (déjà mise en cache sur tower) : elle
+      # embarque un client ssh (OpenSSH) — vérifié.
+      image: quay.io/buildah/stable
+    steps:
+      - name: Déclenchement de la mise à jour sur tower (ssh forced-command)
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -e
+          if [ -z "${DEPLOY_KEY}" ]; then
+            echo "AVERTISSEMENT: secret DEPLOY_SSH_KEY vide — déploiement ignoré."
+            echo "Créer le secret: Settings -> Actions -> Secrets -> DEPLOY_SSH_KEY"
+            echo "(clé publique à ajouter sur tower avec command= update-tokmeter.sh)"
+            exit 0
+          fi
+          command -v ssh >/dev/null 2>&1 || { echo "ERREUR: client ssh absent de l'image du job"; exit 1; }
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "${DEPLOY_KEY}" > "$HOME/.ssh/id_deploy"
+          chmod 600 "$HOME/.ssh/id_deploy"
+          # La clé a une commande forcée : l'argument distant est ignoré, seul
+          # update-tokmeter.sh s'exécute. accept-new : première connexion OK.
+          ssh -i "$HOME/.ssh/id_deploy" \
+              -o BatchMode=yes \
+              -o StrictHostKeyChecking=accept-new \
+              root@<TOWER_LAN_IP> "update-tokmeter"
+          echo "Déploiement terminé (le détail figure dans /mnt/user/appdata/llama-tokmeter/update.log sur tower)"

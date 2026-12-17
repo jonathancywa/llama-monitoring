@@ -1,6 +1,6 @@
 # llama.cpp monitoring on « tower » — permanent token counters, Prometheus, Grafana and Home Assistant
 
-**Document written on 15 December 2026, updated on 17 December 2026** (meter.py v5.1 + 3-day GPU payback, "formatted" k/M/Md sensors of the HA integration installed via the Home Assistant Marketplace (GitHub mirror), Gitea/GitHub release automation, Unraid templates). All data was re-checked live on *tower* (Unraid server, `<TOWER_LAN_IP>`) on 14–16/12/2026 (UTC): scripts, configurations, containers (`docker inspect`) and live metrics. Metrics snapshot: **2026-12-16T00:22:09Z**.
+**Document written on 15 December 2026, updated on 17 December 2026** (meter.py v5.1 + 3-day GPU payback, "formatted" k/M/Md sensors of the HA integration installed via the Home Assistant Marketplace (GitHub mirror), Gitea/GitHub release automation, **llama-tokmeter automatic update chain (§3.7)**, Unraid templates). All data was re-checked live on *tower* (Unraid server, `<TOWER_LAN_IP>`) on 14–16/12/2026 (UTC): scripts, configurations, containers (`docker inspect`) and live metrics. Metrics snapshot: **2026-12-16T00:22:09Z**.
 
 ## 1. Executive summary
 
@@ -228,6 +228,23 @@ Since 2026-12-16 the repository carries a Gitea Actions pipeline (`.gitea/workfl
 - **Prerequisite — runner**: Gitea Actions requires an online runner. Template provided: `templates/my-gitea-runner.xml` (image `gitea/runner:6.2.1` — the binary was renamed from `act_runner` in v5, v6.x requires Gitea ≥ 1.26.2; Docker socket mounted, persistent state in `/data`, IP <RUNNER_IP>, label `ubuntu-latest`). Configuration: `/mnt/user/appdata/gitea-runner/config.yaml` (variable `CONFIG_FILE`) sets `container.privileged: true` — required because `buildah bud` needs CAP_SYS_ADMIN inside the job container. Setup: registration token from Gitea (repo → Settings → Actions → Runners, API endpoint `POST …/actions/runners/registration-token`), pasted into the template variable, then start (self-registration on first boot). ⚠️ The Docker socket + privileged job containers grant root-equivalent host access: trusted-DMZ container only.
 - **Release procedure**: `git tag -a vNEXT -m "…" && git push origin vNEXT` → the image is published automatically. (2026-12-17: first successful run — run 12 on tag v5.0.1; `v5.0.1` + `latest` published to <REGISTRY_IP>:5000 and `docker pull` verified on tower.)
 
+#### Automatic update on tower — script + scheduler + CI deploy (2026-12-17)
+
+**Why this chain exists**: Unraid's native update mechanism (Docker tab "Check for updates", Community Applications auto-update) **does not consult private registries** — `<REGISTRY_IP>:5000` (plain HTTP) is invisible to them, and a template-managed container's `:latest` tag never updates itself. Hence a dedicated chain, deployed on 2026-12-17 (first target: **v5.1.0**).
+
+- **Script**: `/boot/config/scripts/update-tokmeter.sh` — **persistent** location (USB flash `boot/config`; `/usr/local/bin` and `/root` are RAM on Unraid). Minimal deps: bash, jq, docker, flock — **no curl** on the host, HTTP goes through `/dev/tcp`. Logic:
+  1. `flock` lock (no overlap possible);
+  2. registry `:latest` digest via the `Docker-Content-Digest` header (Accept: OCI + Docker manifest mediatypes);
+  3. comparison with the **actual** digest of the running container's image (`docker inspect` → RepoDigests) and with the local `:latest` — equal → log "up-to-date", exit 0 (idempotence verified);
+  4. otherwise: `docker pull` (+ extra tags via `--tag vX.Y.Z`), then **verify** the pulled digest == registry digest;
+  5. **recreate**: the full `docker run` command is derived live from the current container's `docker inspect` (jq) — image, network `br1.5` + IP `<TOKMETER_IP>` + MAC, `/state` bind, **all** environment variables, **all** labels incl. `net.unraid.docker.*` (icon/managed/webui — the `my-llama-Tokmeter.xml` template is not used for recreation), log opts, restart policy, entrypoint/cmd, workdir → stop/rm/run. **Safety**: if the run fails, one retry with the **old** (still-local) image + CRITICAL log — the container must never end up absent;
+  6. **verify**: container Up + `http://<TOKMETER_IP>:9101/metrics` answering `tokmeter_up` (`/dev/tcp` probes, 60 s max).
+
+  Modes: `--check` (digest comparison only — exit 2 on drift), `--dry-run` (prints the planned `docker run` command, changes nothing), `--tag vX.Y.Z` (pull an extra tag), default = full. Exit codes: **0** = up-to-date or success, **1** = error, **2** = drift detected (check/dry-run). Persistent log: `/mnt/user/appdata/llama-tokmeter/update.log` (timestamp, old/new digests, action, verification).
+- **Scheduler**: cron **every 15 minutes**. On Unraid the crontab (`/var/spool/cron`) lives in RAM and does not survive reboots: the entry is stored in `/boot/config/scripts/tokmeter.cron` and reinstalled idempotently at every boot by `/boot/config/scripts/tokmeter-cron-install.sh`, invoked by a **single line** appended to `/boot/config/go` (backed up as `go.bak-<date>` first). The same hook also restores the deploy key into `/root/.ssh` (RAM).
+- **CI deploy**: the workflow's `deploy` job (§3.7, `needs: build-push`, `v*` tags only — skipped on `workflow_dispatch`): after the image is published it SSHes to tower with a dedicated ed25519 key stored in the Gitea Actions secret **`DEPLOY_SSH_KEY`** (created via the API `PUT /repos/{owner}/{repo}/actions/secrets/{name}` with `{"data": …}` — Gitea 28.4 accepts the plaintext value, sealed server-side). On tower, that key carries a **forced command** in `authorized_keys`: `command="/boot/config/scripts/update-tokmeter.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,restrict` — whatever the workflow sends (even `ssh … 'ls'`), **only the update script runs** (restriction proven on 2026-12-17). The private key is generated and stored **on tower only** (`/boot/config/ssh/deploy_tokmeter`, never in the repository nor off tower); if the secret is empty, the job skips cleanly with a warning.
+- **First automated deployment**: v5.1.0 (digest `11a13f22…`) — `state.json` preserved (no reset: money **€2.3745**, **135,446,190** permanent tokens unchanged), Unraid labels intact, IP `.50` kept, Prometheus scrape still OK.
+
 ## 4. Chronological deployment history (UTC)
 
 | Date/time (UTC) | Event |
@@ -248,6 +265,7 @@ Since 2026-12-16 the repository carries a Gitea Actions pipeline (`.gitea/workfl
 | **2026-12-15/16** | **HA integration `llama_meter` v1.0.0** (§7): developed, translated (FR/EN), pushed to Gitea (working source), replicated to the GitHub mirror `https://github.com/jonathancywa/llama-meter-ha`, installed via the Home Assistant **Marketplace** (HA 2026.11+, ex-HACS — GitHub repos only, §7); replaces the `rest:` sensors. Unraid templates updated/created: `my-llama-Tokmeter.xml` (GPU_COST_EUR, PROMETHEUS_URL, log-opt), `my-Gitea.xml`, `my-fwupd-arc.xml`, `my-xestrata-lab.xml` (§6.7). |
 | **2026-12-16 00:22:09Z** | Documentation snapshot (§9.6): money **€1.1269**, 24 h payback **1,262.76 d**, 7 d **−1**. Update of this documentation (v4, Gitea, HA, templates). |
 | **2026-12-17** | **meter.py v5.1**: third payback gauge `llamacpp:gpu_payback_days_3d` (3-day window = 259,200 s, same computation as the 24 h / 7 d ones, §3.6). On the Home Assistant `llama_meter` integration side: six "(formatted)" sensors (readable string state, adaptive k/M/Md unit) + "GPU payback (3 d)" entity. Container still to deploy (tag `v5.1.0` → kaniko image → Unraid template); end-to-end verification to record after deployment. |
+| **2026-12-17** | **v5.1.0 deployed** (registry digest `11a13f22…`) via the new **automatic update chain** (§3.7): script `/boot/config/scripts/update-tokmeter.sh` + 15-min cron reinstalled at boot via `/boot/config/go` + CI `deploy` job (ed25519 forced-command key, Gitea secret `DEPLOY_SSH_KEY`). Counters **preserved with no reset** (money €2.3745, 135,446,190 tokens), Unraid labels + IP `.50` + Prometheus scrape intact. Minor incident during bring-up: the docker CLI did not accept `--mac` (→ `--mac-address`, handled by detection); service restored ~40 s on the old image pending the fix. |
 
 **The LAN relay (history).** Created on 14/12 22:53:48Z because run4 had just proven that no `-p` port publishing is possible for a macvlan container. Exact command used:
 
@@ -942,4 +960,4 @@ Raw counters of the current boot (llama.cpp still started on 2026-12-14T19:46:15
 | Repo `cywa/llama-meter-ha` (local Gitea, `custom_components/llama_meter/`) | integration code §6.9, entities §7 |
 | Live metrics: meter `:9101/metrics`, llama.cpp `:8080/metrics`, Prometheus API `:9090` | snapshot §9.6, targets §3.2, payback §3.6 |
 
-*Document written on 15/12/2026, updated on 16/12/2026. Source of truth: `README.md` (French); this file (`README.en.md`) is its faithful English translation; `README.html` and `README.pdf` are conversions of the French document.*
+*Document written on 15/12/2026, updated on 17/12/2026. Source of truth: `README.md` (French); this file (`README.en.md`) is its faithful English translation; `README.html` and `README.pdf` are conversions of the French document.*
