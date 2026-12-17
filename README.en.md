@@ -1,10 +1,10 @@
 # llama.cpp monitoring on « tower » — permanent token counters, Prometheus, Grafana and Home Assistant
 
-**Document written on 15 December 2026, updated on 16 December 2026** (meter.py v4 + GPU payback, local Gitea server, Home Assistant `llama_meter` integration via the Home Assistant Marketplace (GitHub mirror), Unraid templates). All data was re-checked live on *tower* (Unraid server, `<TOWER_LAN_IP>`) on 14–16/12/2026 (UTC): scripts, configurations, containers (`docker inspect`) and live metrics. Metrics snapshot: **2026-12-16T00:22:09Z**.
+**Document written on 15 December 2026, updated on 17 December 2026** (meter.py v5.1 + 3-day GPU payback, "formatted" k/M/Md sensors of the HA integration installed via the Home Assistant Marketplace (GitHub mirror), Gitea/GitHub release automation, Unraid templates). All data was re-checked live on *tower* (Unraid server, `<TOWER_LAN_IP>`) on 14–16/12/2026 (UTC): scripts, configurations, containers (`docker inspect`) and live metrics. Metrics snapshot: **2026-12-16T00:22:09Z**.
 
 ## 1. Executive summary
 
-llama.cpp's native counters (`llamacpp:*_total`) are reset to zero on **every container restart**: they cannot serve as a « lifetime » total. The project therefore installs a tiny persistent counter, **llama-tokmeter** (`meter.py`, Python stdlib only, **v4 since 15/12/2026**), which accumulates deltas in a state file and re-exposes counters that **never reset**, including an **« money saved » amount in euros** (avoided API equivalent) and, since v4, **two GPU payback gauges** (`llamacpp:gpu_payback_days_24h` / `_7d`: how many days of savings it takes to amortize the GPU card). Prometheus scrapes everything every 5 s, Grafana displays the permanent curves and the money panel, and Home Assistant shows it all through the **custom `llama_meter` integration** (v1.0.0, installed via the **Home Assistant Marketplace** from the **GitHub mirror** `https://github.com/jonathancywa/llama-meter-ha` — the working source being the **local Gitea server** `http://<GITEA_IP>:3000`, auto-mirrored to GitHub — §7, §8), which replaces the old `rest:` sensors. Everything lives on tower's macvlan Docker network `br1.5` (DMZ `<DMZ_SUBNET>/24`), **with no published ports at all** — a verified Docker constraint, not a comfort choice (§2.2). Every container is now managed by an **Unraid template** (standing rule, §6.7).
+llama.cpp's native counters (`llamacpp:*_total`) are reset to zero on **every container restart**: they cannot serve as a « lifetime » total. The project therefore installs a tiny persistent counter, **llama-tokmeter** (`meter.py`, Python stdlib only, **v5.1 since 17/12/2026**), which accumulates deltas in a state file and re-exposes counters that **never reset**, including an **« money saved » amount in euros** (avoided API equivalent) and, since v4, **three GPU payback gauges** (`llamacpp:gpu_payback_days_24h` / `_3d` / `_7d`: how many days of savings it takes to amortize the GPU card; the 3 d since v5.1). Prometheus scrapes everything every 5 s, Grafana displays the permanent curves and the money panel, and Home Assistant shows it all through the **custom `llama_meter` integration** (v1.0.0, installed via the **Home Assistant Marketplace** from the **GitHub mirror** `https://github.com/jonathancywa/llama-meter-ha` — the working source being the **local Gitea server** `http://<GITEA_IP>:3000`, auto-mirrored to GitHub — §7, §8), which replaces the old `rest:` sensors. Everything lives on tower's macvlan Docker network `br1.5` (DMZ `<DMZ_SUBNET>/24`), **with no published ports at all** — a verified Docker constraint, not a comfort choice (§2.2). Every container is now managed by an **Unraid template** (standing rule, §6.7).
 
 ---
 
@@ -129,6 +129,7 @@ Metrics exposed by the meter:
 | `llamacpp:input_tokens_permanent_total` | counter | **all** input tokens = prompt + cached (v4 alias, derived) |
 | `llamacpp:output_tokens_permanent_total` | counter | clearer alias of `tokens_predicted_permanent_total` (v4, derived) |
 | `llamacpp:gpu_payback_days_24h` | gauge | days to amortize the GPU at the last-24-hours savings rate (**v4**, see §3.6; −1 = unknown/not profitable) |
+| `llamacpp:gpu_payback_days_3d` | gauge | days to amortize the GPU at the last-3-days savings rate (**v5.1**, §3.6; −1 = unknown/not profitable) |
 | `llamacpp:gpu_payback_days_7d` | gauge | same, 7-day average (**v4**, §3.6; −1 until enough history) |
 | `llamacpp:server_state` | gauge | live llama.cpp server state: 0 = idle, 1 = prompt processing, 2 = generating, −1 = unknown (**v5**) |
 | `llamacpp:avg_tokens_per_day_3d` | gauge | average permanent tokens per day over a rolling 3-day window (**v5**; −1 = unknown) |
@@ -198,12 +199,13 @@ v4 (15/12/2026) adds two **payback gauges**: how long it takes, at the current s
 **Formulas** (as actually implemented in `compute_payback()`, code in §6.8):
 
 - `avg24 = (meter's current money − llamacpp:money_saved_eur_total in Prometheus at T−86,400 s) / 1` → **€ per day** over the last 24 h;
+- `avg3 = (meter's current money − llamacpp:money_saved_eur_total in Prometheus at T−259,200 s) / 3` → **€ per day** averaged over 3 days (**v5.1**);
 - `avg7 = (meter's current money − llamacpp:money_saved_eur_total in Prometheus at T−604,800 s) / 7` → **€ per day** averaged over 7 days;
 - `payback_days = GPU_COST_EUR / avg` if `avg > 0`, otherwise **−1**.
 
 Historical values are read via the Prometheus API (`/api/v1/query?...&time=<epoch>`, `PROMETHEUS_URL`, default `http://<PROMETHEUS_IP>:9090`). The computation is **refreshed at most every 60 s** by a dedicated thread; the `/metrics` handler only reads the cache — **Prometheus down → −1, the scrape never crashes** (a WARN is logged once per failure episode, then on recovery).
 
-**−1 semantics**: « not yet profitable » / insufficient history. That is: either the average is non-positive (no recent traffic), or the instant T−86,400 s / T−604,800 s does not exist yet in Prometheus (the `llama-tokmeter` job only dates from 14/12/2026). The HA integration translates −1 into an **unavailable** entity — normal behavior, not a bug (§7).
+**−1 semantics**: « not yet profitable » / insufficient history. That is: either the average is non-positive (no recent traffic), or the instant T−86,400 s / T−259,200 s / T−604,800 s does not exist yet in Prometheus (the `llama-tokmeter` job only dates from 14/12/2026). The HA integration translates −1 into an **unavailable** entity — normal behavior, not a bug (§7).
 
 **Measured values**:
 
@@ -245,6 +247,7 @@ Since 2026-12-16 the repository carries a Gitea Actions pipeline (`.gitea/workfl
 | **2026-12-15 22:42:18Z** | **gitea** container deployed (§8): `gitea/gitea:latest` (**28.4.0**), <GITEA_IP>:3000 on br1.5, data `/mnt/user/appdata/gitea`, admin user `cywa`. Public repos `cywa/llama-monitoring` and `cywa/llama-meter-ha` created — anonymous HTTP clone verified (working source; the HA install would later go through the GitHub mirror, §7). Template `my-Gitea.xml`. |
 | **2026-12-15/16** | **HA integration `llama_meter` v1.0.0** (§7): developed, translated (FR/EN), pushed to Gitea (working source), replicated to the GitHub mirror `https://github.com/jonathancywa/llama-meter-ha`, installed via the Home Assistant **Marketplace** (HA 2026.11+, ex-HACS — GitHub repos only, §7); replaces the `rest:` sensors. Unraid templates updated/created: `my-llama-Tokmeter.xml` (GPU_COST_EUR, PROMETHEUS_URL, log-opt), `my-Gitea.xml`, `my-fwupd-arc.xml`, `my-xestrata-lab.xml` (§6.7). |
 | **2026-12-16 00:22:09Z** | Documentation snapshot (§9.6): money **€1.1269**, 24 h payback **1,262.76 d**, 7 d **−1**. Update of this documentation (v4, Gitea, HA, templates). |
+| **2026-12-17** | **meter.py v5.1**: third payback gauge `llamacpp:gpu_payback_days_3d` (3-day window = 259,200 s, same computation as the 24 h / 7 d ones, §3.6). On the Home Assistant `llama_meter` integration side: six "(formatted)" sensors (readable string state, adaptive k/M/Md unit) + "GPU payback (3 d)" entity. Container still to deploy (tag `v5.1.0` → kaniko image → Unraid template); end-to-end verification to record after deployment. |
 
 **The LAN relay (history).** Created on 14/12 22:53:48Z because run4 had just proven that no `-p` port publishing is possible for a macvlan container. Exact command used:
 
@@ -576,21 +579,24 @@ def prom_query_at(expr, when):
 
 ```python
 def compute_payback():
-    """Refresh the GPU payback gauges (v4). Never raises.
+    """Refresh the GPU payback gauges (v4; v5.1 adds the 3-day gauge). Never raises.
 
     avg24 = (own current money - Prometheus money_saved_eur_total at
              now-86400s) / 1  (EUR/day over the last 24 h)
+    avg3  = (own current money - Prometheus money_saved_eur_total at
+             now-259200s) / 3  (EUR/day averaged over the last 3 days)
     avg7  = (own current money - Prometheus money_saved_eur_total at
              now-604800s) / 7  (EUR/day averaged over the last 7 days)
     payback_days = GPU_COST_EUR / avg if avg > 0 else -1.
     A query error or empty result yields -1 for that gauge and logs a warning
     (deduplicated v3-style: once per failure episode, plus on recovery).
     """
-    global payback_24h, payback_7d, payback_warned
+    global payback_24h, payback_3d, payback_7d, payback_warned
     now = time.time()
     with LOCK:
         own = current_money_locked()
     v24 = None
+    v3 = None
     v7 = None
     errors = []
     try:
@@ -598,25 +604,32 @@ def compute_payback():
     except Exception as exc:
         errors.append("24h: %r" % exc)
     try:
+        v3 = prom_query_at(MONEY_METRIC, now - 259200)
+    except Exception as exc:
+        errors.append("3d: %r" % exc)
+    try:
         v7 = prom_query_at(MONEY_METRIC, now - 604800)
     except Exception as exc:
         errors.append("7d: %r" % exc)
     if errors:
         if not payback_warned:
-            log("WARN: payback query failed (%s); reporting %s=%s and/or "
-                "%s=%s until it succeeds again"
+            log("WARN: payback query failed (%s); reporting %s=%s, %s=%s "
+                "and/or %s=%s until it succeeds again"
                 % ("; ".join(errors), PAYBACK_24H_METRIC, "-1",
-                   PAYBACK_7D_METRIC, "-1"))
+                   PAYBACK_3D_METRIC, "-1", PAYBACK_7D_METRIC, "-1"))
         payback_warned = True
     elif payback_warned:
         log("payback: prometheus queries recovered")
         payback_warned = False
     avg24 = (own - v24) / 1.0 if v24 is not None else None
+    avg3 = (own - v3) / 3.0 if v3 is not None else None
     avg7 = (own - v7) / 7.0 if v7 is not None else None
     p24 = GPU_COST_EUR / avg24 if avg24 is not None and avg24 > 0 else -1.0
+    p3 = GPU_COST_EUR / avg3 if avg3 is not None and avg3 > 0 else -1.0
     p7 = GPU_COST_EUR / avg7 if avg7 is not None and avg7 > 0 else -1.0
     with LOCK:
         payback_24h = p24
+        payback_3d = p3
         payback_7d = p7
 ```
 
@@ -680,7 +693,7 @@ USER_SCHEMA = vol.Schema(
 )
 ```
 
-The 11 known metrics are fixed in `const.py` (`ALL_METRICS`): `money_saved_eur_total`, `all_tokens_permanent_total`, `input_tokens_permanent_total`, `output_tokens_permanent_total`, `gpu_payback_days_24h`, `gpu_payback_days_7d`, `server_state`, `avg_tokens_per_day_3d`, `avg_money_eur_per_day_3d`, `cache_hit_ratio`, `tokmeter_up` ; two metrics derived locally (EUR/CHF rate, money in CHF) are added on the entity side. Manifest: `version 1.2.0`, `config_flow: true`, `iot_class: local_polling`, no external dependencies.
+The 12 known metrics are fixed in `const.py` (`ALL_METRICS`): `money_saved_eur_total`, `all_tokens_permanent_total`, `input_tokens_permanent_total`, `output_tokens_permanent_total`, `gpu_payback_days_24h`, `gpu_payback_days_3d`, `gpu_payback_days_7d`, `server_state`, `avg_tokens_per_day_3d`, `avg_money_eur_per_day_3d`, `cache_hit_ratio`, `tokmeter_up` ; two metrics derived locally (EUR/CHF rate, money in CHF) are added on the entity side. Manifest: `version 1.2.0`, `config_flow: true`, `iot_class: local_polling`, no external dependencies.
 
 ### 6.10 Gitea — docker run command (equivalent of the `my-Gitea.xml` template)
 
@@ -738,6 +751,7 @@ A single « Llama Meter » device groups:
 | LLM tokens (input) | `llamacpp:input_tokens_permanent_total` | tokens, `total_increasing` | meter **v4** required |
 | LLM tokens (output) | `llamacpp:output_tokens_permanent_total` | tokens, `total_increasing` | meter **v4** required |
 | GPU payback (24 h) | `llamacpp:gpu_payback_days_24h` | days, `measurement` | value **−1 → entity unavailable** (normal, §3.6) |
+| GPU payback (3 d) | `llamacpp:gpu_payback_days_3d` | days, `measurement` | same; meter **v5.1** required |
 | GPU payback (7 d) | `llamacpp:gpu_payback_days_7d` | days, `measurement` | same; stays −1 while Prometheus history < 7 d |
 | LLM server state | `llamacpp:server_state` | 0/1/2, `measurement` | 0 = idle, 1 = prompt processing, 2 = generating; **−1 → unavailable** ; meter **v5** required |
 | LLM tokens / day (3 d) | `llamacpp:avg_tokens_per_day_3d` | tok/day, `measurement` | **−1 → unavailable** ; meter **v5** required |
@@ -746,6 +760,8 @@ A single « Llama Meter » device groups:
 | Tokmeter online (binary sensor) | `llamacpp:tokmeter_up` | connectivity | `on` if value = 1 |
 
 Any metric missing from the endpoint makes the entity **unavailable** (None), never an error. Display names are defined in `custom_components/llama_meter/translations/` (FR and EN).
+
+Six "(formatted)" sensors (integration ≥ 1.2.0) show the same quantities with an adaptive unit — `850`, `1.2k`, `12.5k`, `1.5M`, `2.3Md`: their state is a **string**, meant for dashboards; the original sensors keep the exact value (history, automations, statistics).
 
 ### 7.3 Migration: remove the old `rest:` sensors
 

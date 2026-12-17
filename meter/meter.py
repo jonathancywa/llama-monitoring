@@ -33,6 +33,12 @@ small: state.json is only rewritten when a permanent total actually changed
 most one line per LOG_MIN_INTERVAL seconds (60 s), except on a detected
 llama.cpp counter restart which is logged immediately.
 
+v5.1 (2026-12-17): adds a third GPU payback gauge,
+llamacpp:gpu_payback_days_3d, computed like the 24 h / 7 d ones from the
+Prometheus history of llamacpp:money_saved_eur_total over a 3-day window
+(259200 s). The Home Assistant llama_meter integration exposes it as the
+"Rentabilité GPU (3 j)" sensor (unavailable until this metric is reported).
+
 Python 3 stdlib only.
 """
 
@@ -73,6 +79,7 @@ ALL_TOKENS_METRIC = "llamacpp:all_tokens_permanent_total"
 INPUT_TOKENS_METRIC = "llamacpp:input_tokens_permanent_total"
 OUTPUT_TOKENS_METRIC = "llamacpp:output_tokens_permanent_total"
 PAYBACK_24H_METRIC = "llamacpp:gpu_payback_days_24h"
+PAYBACK_3D_METRIC = "llamacpp:gpu_payback_days_3d"  # v5.1 (2026-12-17)
 PAYBACK_7D_METRIC = "llamacpp:gpu_payback_days_7d"
 # Live server state and 3-day averages / cache hit ratio added in meter v5
 # (2026-12-16).
@@ -131,6 +138,7 @@ up = 1  # gauge: 1 if the poll loop's last poll succeeded, 0 otherwise
 # slow or failing Prometheus can never stall or crash a scrape.
 # -1 = unknown (query failed/empty) or non-positive average savings rate.
 payback_24h = -1.0
+payback_3d = -1.0
 payback_7d = -1.0
 payback_warned = False  # v3-style dedup: warn once per failure episode
 # Live server state (v5): 0 = idle, 1 = prompt processing, 2 = generating,
@@ -492,21 +500,24 @@ def current_money_locked():
 
 
 def compute_payback():
-    """Refresh the GPU payback gauges (v4). Never raises.
+    """Refresh the GPU payback gauges (v4; v5.1 adds the 3-day gauge). Never raises.
 
     avg24 = (own current money - Prometheus money_saved_eur_total at
              now-86400s) / 1  (EUR/day over the last 24 h)
+    avg3  = (own current money - Prometheus money_saved_eur_total at
+             now-259200s) / 3  (EUR/day averaged over the last 3 days)
     avg7  = (own current money - Prometheus money_saved_eur_total at
              now-604800s) / 7  (EUR/day averaged over the last 7 days)
     payback_days = GPU_COST_EUR / avg if avg > 0 else -1.
     A query error or empty result yields -1 for that gauge and logs a warning
     (deduplicated v3-style: once per failure episode, plus on recovery).
     """
-    global payback_24h, payback_7d, payback_warned
+    global payback_24h, payback_3d, payback_7d, payback_warned
     now = time.time()
     with LOCK:
         own = current_money_locked()
     v24 = None
+    v3 = None
     v7 = None
     errors = []
     try:
@@ -514,25 +525,32 @@ def compute_payback():
     except Exception as exc:
         errors.append("24h: %r" % exc)
     try:
+        v3 = prom_query_at(MONEY_METRIC, now - 259200)
+    except Exception as exc:
+        errors.append("3d: %r" % exc)
+    try:
         v7 = prom_query_at(MONEY_METRIC, now - 604800)
     except Exception as exc:
         errors.append("7d: %r" % exc)
     if errors:
         if not payback_warned:
-            log("WARN: payback query failed (%s); reporting %s=%s and/or "
-                "%s=%s until it succeeds again"
+            log("WARN: payback query failed (%s); reporting %s=%s, %s=%s "
+                "and/or %s=%s until it succeeds again"
                 % ("; ".join(errors), PAYBACK_24H_METRIC, "-1",
-                   PAYBACK_7D_METRIC, "-1"))
+                   PAYBACK_3D_METRIC, "-1", PAYBACK_7D_METRIC, "-1"))
         payback_warned = True
     elif payback_warned:
         log("payback: prometheus queries recovered")
         payback_warned = False
     avg24 = (own - v24) / 1.0 if v24 is not None else None
+    avg3 = (own - v3) / 3.0 if v3 is not None else None
     avg7 = (own - v7) / 7.0 if v7 is not None else None
     p24 = GPU_COST_EUR / avg24 if avg24 is not None and avg24 > 0 else -1.0
+    p3 = GPU_COST_EUR / avg3 if avg3 is not None and avg3 > 0 else -1.0
     p7 = GPU_COST_EUR / avg7 if avg7 is not None and avg7 > 0 else -1.0
     with LOCK:
         payback_24h = p24
+        payback_3d = p3
         payback_7d = p7
 
 
@@ -623,6 +641,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
             # Payback gauges (v4): cached values from payback_loop; reading
             # them here never touches the network, so a scrape can't hang.
             pb24 = payback_24h
+            pb3 = payback_3d
             pb7 = payback_7d
             # Derived counters (v3): computed from the permanent totals at render
             # time, using the *exposed* (rounded) counter values so that consumers
@@ -673,6 +692,10 @@ class MetricsHandler(BaseHTTPRequestHandler):
             "savings rate (-1 if unknown or non-positive)\n"
             "# TYPE %s gauge\n"
             "%s %r\n"
+            "# HELP %s GPU payback time in days at the last 3-day average "
+            "savings rate (-1 if unknown or non-positive)\n"
+            "# TYPE %s gauge\n"
+            "%s %r\n"
             "# HELP %s GPU payback time in days at the last 7-day average "
             "savings rate (-1 if unknown or non-positive)\n"
             "# TYPE %s gauge\n"
@@ -709,6 +732,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
                OUTPUT_TOKENS_METRIC, PERM_PREDICTED_METRIC, OUTPUT_TOKENS_METRIC,
                OUTPUT_TOKENS_METRIC, fmt(d),
                PAYBACK_24H_METRIC, PAYBACK_24H_METRIC, PAYBACK_24H_METRIC, pb24,
+               PAYBACK_3D_METRIC, PAYBACK_3D_METRIC, PAYBACK_3D_METRIC, pb3,
                PAYBACK_7D_METRIC, PAYBACK_7D_METRIC, PAYBACK_7D_METRIC, pb7,
                SERVER_STATE_METRIC, SERVER_STATE_METRIC, SERVER_STATE_METRIC,
                int(st),
