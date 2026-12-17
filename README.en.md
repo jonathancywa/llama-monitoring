@@ -753,7 +753,7 @@ A single « Llama Meter » device groups:
 | GPU payback (24 h) | `llamacpp:gpu_payback_days_24h` | days, `measurement` | value **−1 → entity unavailable** (normal, §3.6) |
 | GPU payback (3 d) | `llamacpp:gpu_payback_days_3d` | days, `measurement` | same; meter **v5.1** required |
 | GPU payback (7 d) | `llamacpp:gpu_payback_days_7d` | days, `measurement` | same; stays −1 while Prometheus history < 7 d |
-| LLM server state | `llamacpp:server_state` | 0/1/2, `measurement` | 0 = idle, 1 = prompt processing, 2 = generating; **−1 → unavailable** ; meter **v5** required |
+| LLM server state | `llamacpp:server_state` | enum | "Idle" / "Prompt processing" / "Generating" / "Unknown"; **−1 → "Unknown"** (visible, not unavailable) ; meter **v5** required ; integration ≥ 1.2.0 |
 | LLM tokens / day (3 d) | `llamacpp:avg_tokens_per_day_3d` | tok/day, `measurement` | **−1 → unavailable** ; meter **v5** required |
 | Money saved / day (3 d) | `llamacpp:avg_money_eur_per_day_3d` | €/day, `measurement` | **−1 → unavailable** ; meter **v5** required |
 | Prompt cache hit ratio | `llamacpp:cache_hit_ratio` | ratio 0..1, `measurement` | 0.967 = 96.7 % ; **−1 → unavailable** ; meter **v5** required |
