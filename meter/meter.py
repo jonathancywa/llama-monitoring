@@ -1,43 +1,16 @@
-#!/usr/bin/env python3
-"""llama-tokmeter: permanent cumulative token counter for llama.cpp.
+"""llama-tokmeter v6 — permanent token counter with multi-backend auto-detection.
 
-Polls the llama.cpp /metrics endpoint, accumulates counter deltas into a
-persistent state file (so totals survive llama.cpp container restarts,
-Prometheus retention purges and host reboots), and re-exposes the permanent
-totals as Prometheus metrics on its own /metrics endpoint.
+Backends:
+- llama.cpp : OpenMetrics /metrics body, llamacpp:* raw counter names;
+- maya      : JSON body (engine status endpoint) with engine/live/totals
+              sections (totals.prompt_tokens / totals.reused /
+              totals.output_tokens, live.state).
 
-v4 (2026-12-15): adds derived input/output token aliases and two GPU payback
-gauges (llamacpp:gpu_payback_days_24h / _7d) computed from historical
-llamacpp:money_saved_eur_total values queried from Prometheus.
-
-v5 (2026-12-16): adds the live llama.cpp server state gauge
-(llamacpp:server_state: 0 idle, 1 prompt processing, 2 generating, -1
-unknown), derived from llamacpp:requests_processing plus the per-poll
-deltas of the prompt-token and n_decode counters (verified live: the
-llama.cpp throughput gauges can stay at 0 for a whole request and
-tokens_predicted_total only jumps when the request completes, while
-n_decode_total moves in real time during generation), two
-3-day average gauges (llamacpp:avg_tokens_per_day_3d and
-llamacpp:avg_money_eur_per_day_3d, computed from Prometheus history of the
-permanent counters), and a cache hit ratio gauge (llamacpp:cache_hit_ratio =
-cached / (uncached + cached) over the permanent totals) so consumers such as
-the Home Assistant llama_meter integration can display the cache hit rate
-directly without doing the division themselves. The permanent cached token
-total (llamacpp:prompt_tokens_cached_permanent_total) has been exposed since
-meter v2 and is unchanged.
-
-v5 also lowers the default poll interval from 30 s to 5 s (server_state and
-the token deltas become much more responsive). Disk/log footprint stays
-small: state.json is only rewritten when a permanent total actually changed
-(existing behaviour), and the "totals updated" log line is throttled to at
-most one line per LOG_MIN_INTERVAL seconds (60 s), except on a detected
-llama.cpp counter restart which is logged immediately.
-
-v5.1 (2026-12-17): adds a third GPU payback gauge,
-llamacpp:gpu_payback_days_3d, computed like the 24 h / 7 d ones from the
-Prometheus history of llamacpp:money_saved_eur_total over a 3-day window
-(259200 s). The Home Assistant llama_meter integration exposes it as the
-"Rentabilité GPU (3 j)" sensor (unavailable until this metric is reported).
+The permanent-counter engine (deltas, state.json, money, GPU payback,
+rolling averages, cache hit ratio) is backend-agnostic. The backend is
+auto-detected per poll (metrics response format), overridable with
+BACKEND=llamacpp|maya. Exposed metrics use the neutral ai:* prefix;
+ai_backend reports the detected engine.
 
 Python 3 stdlib only.
 """
@@ -54,12 +27,16 @@ import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# v5 (2026-12-16): default lowered from 30 s to 5 s for a more responsive
+# v6 (2026-12-18): default lowered from 30 s to 5 s for a more responsive
 # server_state gauge; state.json is still only written when a total changes.
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "5"))
-LLAMA_METRICS_URL = os.environ.get(
-    "LLAMA_METRICS_URL", "http://127.0.0.1:8080/metrics"
+# v6: the source URL can serve either an OpenMetrics body (llama.cpp) or a
+# JSON engine-status body (maya); the format is auto-detected. BACKEND can
+# pin the backend explicitly (llamacpp|maya), default "auto".
+METRICS_URL = os.environ.get(
+    "LLAMA_METRICS_URL", os.environ.get("METRICS_URL", "http://127.0.0.1:8080/metrics")
 )
+BACKEND_MODE = os.environ.get("BACKEND", "auto").strip().lower()
 PROM_URL = os.environ.get("PROM_URL", "http://127.0.0.1:9090")
 STATE_DIR = os.environ.get("STATE_DIR", ".")
 PORT = int(os.environ.get("PORT", "9101"))
@@ -67,35 +44,40 @@ STATE_FILE = os.path.join(STATE_DIR, "state.json")
 HTTP_TIMEOUT = 10.0
 SEED_RANGE = os.environ.get("SEED_RANGE", "120d")
 
+# Raw llama.cpp metric names (v5 and earlier).
 PROMPT_METRIC = "llamacpp:prompt_tokens_total"
 PREDICTED_METRIC = "llamacpp:tokens_predicted_total"
 CACHED_METRIC = "llamacpp:prompt_tokens_cached_total"
-PERM_PROMPT_METRIC = "llamacpp:prompt_tokens_permanent_total"
-PERM_PREDICTED_METRIC = "llamacpp:tokens_predicted_permanent_total"
-PERM_CACHED_METRIC = "llamacpp:prompt_tokens_cached_permanent_total"
-MONEY_METRIC = "llamacpp:money_saved_eur_total"
-ALL_TOKENS_METRIC = "llamacpp:all_tokens_permanent_total"
-# Derived aliases and payback gauges added in meter v4 (2026-12-15).
-INPUT_TOKENS_METRIC = "llamacpp:input_tokens_permanent_total"
-OUTPUT_TOKENS_METRIC = "llamacpp:output_tokens_permanent_total"
-PAYBACK_24H_METRIC = "llamacpp:gpu_payback_days_24h"
-PAYBACK_3D_METRIC = "llamacpp:gpu_payback_days_3d"  # v5.1 (2026-12-17)
-PAYBACK_7D_METRIC = "llamacpp:gpu_payback_days_7d"
-# Live server state and 3-day averages / cache hit ratio added in meter v5
-# (2026-12-16).
-SERVER_STATE_METRIC = "llamacpp:server_state"
-AVG_TOKENS_3D_METRIC = "llamacpp:avg_tokens_per_day_3d"
-AVG_MONEY_3D_METRIC = "llamacpp:avg_money_eur_per_day_3d"
-CACHE_HIT_RATIO_METRIC = "llamacpp:cache_hit_ratio"
-# Raw llama.cpp gauges used to derive the server state (the requests gauge
-# is required — without it the state is -1; the decode counter is optional).
 REQUESTS_PROCESSING_METRIC = "llamacpp:requests_processing"
 N_DECODE_METRIC = "llamacpp:n_decode_total"
+
+# Exposed metric names — neutral ai:* prefix since v6. The permanent
+# counters keep the same key names as before, only the prefix changed.
+PERM_PROMPT_METRIC = "ai:prompt_tokens_permanent_total"
+PERM_PREDICTED_METRIC = "ai:tokens_predicted_permanent_total"
+PERM_CACHED_METRIC = "ai:prompt_tokens_cached_permanent_total"
+MONEY_METRIC = "ai:money_saved_eur_total"
+ALL_TOKENS_METRIC = "ai:all_tokens_permanent_total"
+INPUT_TOKENS_METRIC = "ai:input_tokens_permanent_total"
+OUTPUT_TOKENS_METRIC = "ai:output_tokens_permanent_total"
+PAYBACK_24H_METRIC = "ai:gpu_payback_days_24h"
+PAYBACK_3D_METRIC = "ai:gpu_payback_days_3d"
+PAYBACK_7D_METRIC = "ai:gpu_payback_days_7d"
+SERVER_STATE_METRIC = "ai:server_state"
+AVG_TOKENS_3D_METRIC = "ai:avg_tokens_per_day_3d"
+AVG_MONEY_3D_METRIC = "ai:avg_money_eur_per_day_3d"
+CACHE_HIT_RATIO_METRIC = "ai:cache_hit_ratio"
+BACKEND_METRIC = "ai:backend"
+# Numeric encoding of the backend for the ai_backend gauge:
+# 0 = unknown, 1 = llamacpp, 2 = maya.
+BACKEND_CODES = {"unknown": 0, "llamacpp": 1, "maya": 2}
+UP_METRIC = "ai:tokmeter_up"
+
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
 AVG_REFRESH = 300.0  # recompute the 3-day averages at most every 5 min
 # Minimum delay between two "totals updated" log lines (v5): with the 5 s
 # poll, an active server would otherwise log a line every poll; a detected
-# llama.cpp counter restart is always logged immediately.
+# counter restart is always logged immediately.
 LOG_MIN_INTERVAL = 60.0
 
 # Tariffs (EUR per million tokens), env-configurable. v3 (2026-12-14).
@@ -142,12 +124,15 @@ payback_3d = -1.0
 payback_7d = -1.0
 payback_warned = False  # v3-style dedup: warn once per failure episode
 # Live server state (v5): 0 = idle, 1 = prompt processing, 2 = generating,
-# -1 = unknown (llama.cpp unreachable or the gauge is missing).
+# -1 = unknown (backend unreachable or the state is not exposed).
 # Updated by poll_once on every poll; the /metrics handler only reads it.
 server_state = -1.0
-# Raw (prompt, predicted, n_decode) counter values from the previous
-# successful poll, used to compute the per-poll deltas that distinguish
-# prompt processing from generation. None until the first successful poll.
+# Active backend (v6): "llamacpp", "maya" or "unknown" until the first
+# successful poll. Auto-detected per poll; see detect_backend().
+backend = "unknown"
+# Raw counter values from the previous successful poll (per backend), used
+# to compute the per-poll deltas that distinguish prompt processing from
+# generation (llama.cpp). None until the first successful poll.
 prev_poll = None
 # Timestamp of the last "totals updated" log line (v5 log throttling).
 last_totals_log = 0.0
@@ -158,9 +143,26 @@ avg_tokens_3d = -1.0
 avg_money_3d = -1.0
 avg_warned = False  # v3-style dedup: warn once per failure episode
 
+# maya live.state -> server_state mapping (v6). Anything else yields -1
+# (unknown) for the llamacpp-compatible enum.
+MAYA_STATES = {
+    "idle": 0.0,
+    "queued": 3.0,
+    "prefill": 1.0,
+    "prompt_processing": 1.0,
+    "decode": 2.0,
+    "generating": 2.0,
+    "writing": 2.0,
+}
+
 
 def log(msg):
     print("%s %s" % (datetime.now().isoformat(timespec="seconds"), msg), flush=True)
+
+
+if BACKEND_MODE not in ("auto", "llamacpp", "maya"):
+    log("WARN: invalid BACKEND %r; falling back to auto" % BACKEND_MODE)
+    BACKEND_MODE = "auto"
 
 
 def fmt(v):
@@ -193,6 +195,70 @@ def parse_optional(body, name):
         return parse_counter(body, name)
     except ValueError:
         return None
+
+
+def detect_backend(body):
+    """Auto-detect the backend from a metrics response body (v6).
+
+    Returns "llamacpp" when the body is an OpenMetrics text exposing the
+    llama.cpp counters, "maya" when it is a JSON engine-status object with
+    engine/live/totals sections, or None when neither matches. The format
+    is unambiguous: maya serves a JSON object, llama.cpp serves text lines
+    with `llamacpp:` names.
+    """
+    stripped = body.lstrip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return None
+        if isinstance(data, dict) and "engine" in data and "totals" in data:
+            return "maya"
+        return None
+    try:
+        parse_counter(body, PROMPT_METRIC)
+        return "llamacpp"
+    except ValueError:
+        return None
+
+
+def maya_snapshot(body):
+    """Extract a backend-agnostic snapshot from a maya JSON body (v6).
+
+    Returns (raw_p, raw_d, raw_c, active, phase) where:
+    - raw_p/raw_d/raw_c = cumulative prompt (uncached) / output / reused
+      (cached) token totals; maya resets them at engine restart, like
+      llama.cpp (same delta/reset logic applies);
+    - active = True when a request is in flight;
+    - phase = maya's live.phase (or derived from state) or None.
+    """
+    data = json.loads(body)
+    totals = data.get("totals") or {}
+    live = data.get("live") or {}
+    raw_p = float(totals.get("prompt_tokens") or 0)
+    raw_d = float(totals.get("output_tokens") or 0)
+    raw_c = float(totals.get("reused") or 0)
+    st = live.get("state")
+    active = bool(live.get("active") or live.get("queued") or
+                 (st is not None and st != "idle"))
+    phase = live.get("phase") or (st if st not in (None, "idle") else None)
+    return raw_p, raw_d, raw_c, active, phase
+
+
+def derive_server_state_maya(live_state, active):
+    """Map a maya live state onto the llama.cpp-compatible server_state enum.
+
+    0 = idle, 1 = prompt processing, 2 = generating, 3 = queued,
+    -1 = unknown (state not exposed / unreachable; last value kept).
+    """
+    if live_state is None:
+        return -1.0 if not active else 1.0
+    if live_state == "idle":
+        return 0.0
+    mapped = MAYA_STATES.get(str(live_state).lower())
+    if mapped is not None:
+        return mapped
+    return 1.0 if active else -1.0
 
 
 def derive_server_state(requests, d_prompt, d_decode, d_pred, prev_state):
@@ -347,57 +413,110 @@ def seed_from_prom(raw_prompt, raw_pred, raw_cached=None):
 
 def poll_once():
     global up, cached_seed_needed, cached_missing_logged, server_state, prev_poll
-    global last_totals_log
+    global last_totals_log, backend
     try:
-        body = fetch(LLAMA_METRICS_URL)
-        raw_p = parse_counter(body, PROMPT_METRIC)
-        raw_d = parse_counter(body, PREDICTED_METRIC)
+        body = fetch(METRICS_URL)
     except Exception as exc:
         if up:
             log("poll failed: %r (keeping totals)" % exc)
         up = 0
         return
-    # Cached bucket is optional in the body: if llama.cpp ever stops exposing
-    # it, freeze cached totals for this poll but keep prompt/predicted intact.
-    raw_c = None
-    try:
-        raw_c = parse_counter(body, CACHED_METRIC)
-        cached_missing_logged = False
-    except ValueError:
-        if not cached_missing_logged:
-            log("WARN: %s not found in llama.cpp /metrics body; cached totals "
-                "frozen until it reappears" % CACHED_METRIC)
-            cached_missing_logged = True
-    # Live server state (v5): requests_processing plus the per-poll deltas
-    # of prompt_tokens_total and n_decode_total (and tokens_predicted_total
-    # as a fallback). If the requests gauge is missing the state goes to -1
-    # (unknown); when llama.cpp is unreachable the poll fails earlier and
-    # the last known state is kept. The llama.cpp throughput gauges are NOT
-    # used: verified live they can stay at 0 for an entire request.
-    raw_nd = parse_optional(body, N_DECODE_METRIC)
-    d_prompt = 0.0
-    d_pred = 0.0
-    d_decode = 0.0
-    if prev_poll is not None:
-        if raw_p >= prev_poll[0]:
-            d_prompt = raw_p - prev_poll[0]
-        if raw_d >= prev_poll[1]:
-            d_pred = raw_d - prev_poll[1]
-        if raw_nd is not None and raw_nd >= prev_poll[2]:
-            d_decode = raw_nd - prev_poll[2]
-    server_state = derive_server_state(
-        parse_optional(body, REQUESTS_PROCESSING_METRIC),
-        d_prompt, d_decode, d_pred, server_state,
-    )
-    prev_poll = (raw_p, raw_d, raw_nd if raw_nd is not None else
-                 (prev_poll[2] if prev_poll else 0.0))
+    # v6: backend selection — pinned by BACKEND, else auto-detected from the
+    # body format. A pinned-but-mismatched body is a poll failure.
+    detected = detect_backend(body)
+    if BACKEND_MODE == "auto":
+        if detected is None:
+            if up:
+                log("poll failed: unrecognised metrics body (not llama.cpp "
+                    "OpenMetrics nor maya JSON) — keeping totals")
+            up = 0
+            return
+        new_backend = detected
+    else:
+        new_backend = BACKEND_MODE
+        if detected is not None and detected != new_backend:
+            log("poll failed: BACKEND pinned to %r but body looks like %r — "
+                "keeping totals" % (new_backend, detected))
+            up = 0
+            return
+        if detected is None and new_backend == "maya":
+            # A JSON body that does not parse as maya is a failure; an
+            # OpenMetrics body under maya pin is tolerated only if it parses
+            # (should not happen — maya always serves JSON).
+            if up:
+                log("poll failed: maya backend but body is not maya JSON — "
+                    "keeping totals")
+            up = 0
+            return
+    if new_backend != backend:
+        log("backend: %s -> %s (auto-detection)" % (backend, new_backend)
+            if BACKEND_MODE == "auto" else
+            "backend: %s -> %s (pinned)" % (backend, new_backend))
+        backend = new_backend
+        # Delta baselines are per backend; reset so the first poll after a
+        # switch cannot produce bogus deltas (permanent totals are kept).
+        prev_poll = None
+    if backend == "maya":
+        try:
+            raw_p, raw_d, raw_c, active, phase = maya_snapshot(body)
+        except Exception as exc:
+            if up:
+                log("poll failed: maya body parse (%r) — keeping totals" % exc)
+            up = 0
+            return
+        server_state = derive_server_state_maya(
+            (json.loads(body).get("live") or {}).get("state"), active)
+    else:
+        try:
+            raw_p = parse_counter(body, PROMPT_METRIC)
+            raw_d = parse_counter(body, PREDICTED_METRIC)
+        except Exception as exc:
+            if up:
+                log("poll failed: %r (keeping totals)" % exc)
+            up = 0
+            return
+        # Cached bucket is optional in the body: if the backend ever stops
+        # exposing it, freeze cached totals for this poll but keep
+        # prompt/predicted intact.
+        raw_c = None
+        try:
+            raw_c = parse_counter(body, CACHED_METRIC)
+            cached_missing_logged = False
+        except ValueError:
+            if not cached_missing_logged:
+                log("WARN: %s not found in metrics body; cached totals "
+                    "frozen until it reappears" % CACHED_METRIC)
+                cached_missing_logged = True
+        # Live server state (v5): requests_processing plus the per-poll deltas
+        # of prompt_tokens_total and n_decode_total (and tokens_predicted_total
+        # as a fallback). If the requests gauge is missing the state goes to -1
+        # (unknown); when the backend is unreachable the poll fails earlier
+        # and the last known state is kept. The llama.cpp throughput gauges
+        # are NOT used: verified live they can stay at 0 for an entire request.
+        raw_nd = parse_optional(body, N_DECODE_METRIC)
+        d_prompt = 0.0
+        d_pred = 0.0
+        d_decode = 0.0
+        if prev_poll is not None:
+            if raw_p >= prev_poll[0]:
+                d_prompt = raw_p - prev_poll[0]
+            if raw_d >= prev_poll[1]:
+                d_pred = raw_d - prev_poll[1]
+            if raw_nd is not None and raw_nd >= prev_poll[2]:
+                d_decode = raw_nd - prev_poll[2]
+        server_state = derive_server_state(
+            parse_optional(body, REQUESTS_PROCESSING_METRIC),
+            d_prompt, d_decode, d_pred, server_state,
+        )
+        prev_poll = (raw_p, raw_d, raw_nd if raw_nd is not None else
+                     (prev_poll[2] if prev_poll else 0.0))
     up = 1
     with LOCK:
         if not state["seeded"]:
             seed_from_prom(raw_p, raw_d, raw_c)
             return
         # Delta per metric: normal increase, or the whole new (post-restart)
-        # value if the raw counter went backwards (container restarted).
+        # value if the raw counter went backwards (engine restarted).
         if raw_p >= state["last_prompt"]:
             dp = raw_p - state["last_prompt"]
         else:
@@ -467,7 +586,7 @@ def poll_once():
             now = time.time()
             if restarted or now - last_totals_log >= LOG_MIN_INTERVAL:
                 last_totals_log = now
-                suffix = " (llama.cpp counter restarted)" if restarted else ""
+                suffix = " (backend counter restarted)" if restarted else ""
                 log("totals updated%s: prompt=%s predicted=%s cached=%s"
                     % (suffix, fmt(perm_p), fmt(perm_d), fmt(perm_c)))
 
@@ -572,7 +691,7 @@ def compute_averages():
     avg_money_3d  = increase(money_saved_eur_total[AVG_WINDOW]) / N
     where N is the window length in days (3 by default, from AVG_WINDOW).
     Both query the meter's OWN permanent counters in Prometheus, so the
-    averages stay correct across llama.cpp restarts. During the first days
+    averages stay correct across backend restarts. During the first days
     after install (or after a Prometheus reset) the window is only partially
     filled and the averages under-report until enough history exists.
     A query error or empty result yields -1 for that gauge, warned once per
@@ -661,6 +780,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
             cache_hit_ratio = ci / input_total if input_total > 0 else -1.0
             at3 = avg_tokens_3d
             am3 = avg_money_3d
+            bk = backend
         body = (
             "# HELP %s Cumulative prompt tokens since meter install "
             "(survives restarts)\n"
@@ -700,9 +820,9 @@ class MetricsHandler(BaseHTTPRequestHandler):
             "savings rate (-1 if unknown or non-positive)\n"
             "# TYPE %s gauge\n"
             "%s %r\n"
-            "# HELP %s Live llama.cpp server state: 0 = idle, 1 = prompt "
-            "processing, 2 = generating, -1 = unknown (last known value is "
-            "kept while llama.cpp is unreachable)\n"
+            "# HELP %s Live backend server state: 0 = idle, 1 = prompt "
+            "processing, 2 = generating, 3 = queued (maya), -1 = unknown "
+            "(last known value is kept while the backend is unreachable)\n"
             "# TYPE %s gauge\n"
             "%s %d\n"
             "# HELP %s Average permanent tokens per day over the last %s "
@@ -719,9 +839,13 @@ class MetricsHandler(BaseHTTPRequestHandler):
             "cached / (uncached + cached), 0..1 (-1 if no input tokens yet)\n"
             "# TYPE %s gauge\n"
             "%s %r\n"
-            "# HELP llamacpp:tokmeter_up 1 if meter loop is healthy\n"
-            "# TYPE llamacpp:tokmeter_up gauge\n"
-            "llamacpp:tokmeter_up %d\n"
+            "# HELP %s Active inference backend: 0 = unknown, 1 = llamacpp, "
+            "2 = maya (auto-detected from the metrics response)\n"
+            "# TYPE %s gauge\n"
+            "%s %d\n"
+            "# HELP %s 1 if meter loop is healthy\n"
+            "# TYPE %s gauge\n"
+            "%s %d\n"
             % (PERM_PROMPT_METRIC, PERM_PROMPT_METRIC, PERM_PROMPT_METRIC, fmt(p),
                PERM_PREDICTED_METRIC, PERM_PREDICTED_METRIC,
                PERM_PREDICTED_METRIC, fmt(d),
@@ -742,7 +866,9 @@ class MetricsHandler(BaseHTTPRequestHandler):
                AVG_MONEY_3D_METRIC, am3,
                CACHE_HIT_RATIO_METRIC, CACHE_HIT_RATIO_METRIC,
                CACHE_HIT_RATIO_METRIC, cache_hit_ratio,
-               u)
+               BACKEND_METRIC, BACKEND_METRIC, BACKEND_METRIC,
+               BACKEND_CODES.get(bk, 0),
+               UP_METRIC, UP_METRIC, UP_METRIC, u)
         ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -800,11 +926,12 @@ def main():
     ta.start()
 
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), MetricsHandler)
-    log("llama-tokmeter up: serving /metrics on 0.0.0.0:%d (poll interval %ss) "
-        "(prices EUR/Mtok: prompt=%g cached=%g output=%g; gpu cost=%g EUR, "
-        "payback lookups via %s, refresh %gs)"
-        % (PORT, POLL_INTERVAL, PRICES_PROMPT_PER_MTOK, PRICES_CACHED_PER_MTOK,
-           PRICES_OUTPUT_PER_MTOK, GPU_COST_EUR, PROMETHEUS_URL, PAYBACK_REFRESH))
+    log("llama-tokmeter up: serving /metrics on 0.0.0.0:%d (poll interval %ss, "
+        "backend %s) (prices EUR/Mtok: prompt=%g cached=%g output=%g; gpu "
+        "cost=%g EUR, payback lookups via %s, refresh %gs)"
+        % (PORT, POLL_INTERVAL, BACKEND_MODE, PRICES_PROMPT_PER_MTOK,
+           PRICES_CACHED_PER_MTOK, PRICES_OUTPUT_PER_MTOK, GPU_COST_EUR,
+           PROMETHEUS_URL, PAYBACK_REFRESH))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
