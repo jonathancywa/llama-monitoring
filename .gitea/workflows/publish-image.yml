@@ -1,10 +1,15 @@
 name: publish-image
 
 # Build the llama-tokmeter Docker image and push it to the local registry
-# <REGISTRY_IP>:5000 (plain HTTP registry, anonymous push allowed) on every
-# git tag v* (and on manual dispatch). Unraid side: just pull the image
-# (the registry must be declared as insecure-registries in dockerd, see
+# on every git tag v* (and on manual dispatch). Unraid side: just pull the
+# image (the registry must be declared as insecure-registries in dockerd, see
 # README §3.7).
+#
+# Values are read from repository secrets (Settings -> Actions -> Secrets):
+#   REGISTRY_URL       local registry host:port (plain HTTP, anonymous push)
+#   TOWER_SSH_TARGET   host the deploy job SSHes into (root@…)
+#   DEPLOY_SSH_KEY     ed25519 deploy key (forced command on the target host)
+# Nothing internal is hardcoded in this file (the repo is public).
 #
 # Le job tourne dans l'image buildah (quay.io/buildah/stable) : aucun démon
 # Docker n'est requis. buildah construit dans son propre conteneur avec le
@@ -41,9 +46,15 @@ jobs:
           echo "source: ${SRC}"
           echo "SRC=${SRC}" >> "${GITHUB_ENV}"
 
-      - name: Build et push vers <REGISTRY_IP>:5000
+      - name: Build et push vers le registre local
+        env:
+          REGISTRY: ${{ secrets.REGISTRY_URL }}
         run: |
           set -e
+          if [ -z "${REGISTRY}" ]; then
+            echo "ERREUR: secret REGISTRY_URL vide — à configurer en Settings -> Actions -> Secrets."
+            exit 1
+          fi
           TAG="${GITHUB_REF_NAME}"
           [ -n "${TAG}" ] || TAG="manual"
           # Registre local en HTTP clair : le déclarer insecure pour
@@ -55,7 +66,7 @@ jobs:
             'unqualified-search-registries = ["docker.io"]' \
             '' \
             '[[registry]]' \
-            'location = "<REGISTRY_IP>:5000"' \
+            "location = \"${REGISTRY}\"" \
             'insecure = true' \
             > /etc/containers/registries.conf
           # vfs : indispensable dans un conteneur job. Le drapeau est GLOBAL
@@ -64,14 +75,14 @@ jobs:
           # défaut ≠ vfs du build). Deux tags publiés : <tag> et latest.
           buildah --storage-driver vfs bud \
             -f "${SRC}/meter/Dockerfile" \
-            -t "<REGISTRY_IP>:5000/llama-tokmeter:${TAG}" \
-            -t "<REGISTRY_IP>:5000/llama-tokmeter:latest" \
+            -t "${REGISTRY}/llama-tokmeter:${TAG}" \
+            -t "${REGISTRY}/llama-tokmeter:latest" \
             "${SRC}/meter"
-          buildah --storage-driver vfs push --tls-verify=false "<REGISTRY_IP>:5000/llama-tokmeter:${TAG}"
-          buildah --storage-driver vfs push --tls-verify=false "<REGISTRY_IP>:5000/llama-tokmeter:latest"
+          buildah --storage-driver vfs push --tls-verify=false "${REGISTRY}/llama-tokmeter:${TAG}"
+          buildah --storage-driver vfs push --tls-verify=false "${REGISTRY}/llama-tokmeter:latest"
           # Vérification finale : le registre doit lister les deux tags.
           echo "=== tags du registre ==="
-          curl -fsSL "http://<REGISTRY_IP>:5000/v2/llama-tokmeter/tags/list"
+          curl -fsSL "http://${REGISTRY}/v2/llama-tokmeter/tags/list"
           echo
 
   # ---------------------------------------------------------------------------
@@ -98,8 +109,14 @@ jobs:
       - name: Déclenchement de la mise à jour sur tower (ssh forced-command)
         env:
           DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          TOWER_TARGET: ${{ secrets.TOWER_SSH_TARGET }}
         run: |
           set -e
+          if [ -z "${TOWER_TARGET}" ]; then
+            echo "AVERTISSEMENT: secret TOWER_SSH_TARGET vide — déploiement ignoré."
+            echo "Configurer en Settings -> Actions -> Secrets (hôte cible, ex. root@…)"
+            exit 0
+          fi
           if [ -z "${DEPLOY_KEY}" ]; then
             echo "AVERTISSEMENT: secret DEPLOY_SSH_KEY vide — déploiement ignoré."
             echo "Créer le secret: Settings -> Actions -> Secrets -> DEPLOY_SSH_KEY"
@@ -116,5 +133,5 @@ jobs:
           ssh -i "$HOME/.ssh/id_deploy" \
               -o BatchMode=yes \
               -o StrictHostKeyChecking=accept-new \
-              root@<TOWER_LAN_IP> "update-tokmeter"
+              "${TOWER_TARGET}" "update-tokmeter"
           echo "Déploiement terminé (le détail figure dans /mnt/user/appdata/llama-tokmeter/update.log sur tower)"
