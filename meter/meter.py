@@ -58,9 +58,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # server_state gauge; state.json is still only written when a total changes.
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "5"))
 LLAMA_METRICS_URL = os.environ.get(
-    "LLAMA_METRICS_URL", "http://<LLAMACPP_IP>:8080/metrics"
+    "LLAMA_METRICS_URL", "http://127.0.0.1:8080/metrics"
 )
-PROM_URL = os.environ.get("PROM_URL", "http://<PROMETHEUS_IP>:9090")
+PROM_URL = os.environ.get("PROM_URL", "http://127.0.0.1:9090")
 STATE_DIR = os.environ.get("STATE_DIR", ".")
 PORT = int(os.environ.get("PORT", "9101"))
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
@@ -108,7 +108,7 @@ PRICES_OUTPUT_PER_MTOK = float(os.environ.get("PRICES_OUTPUT_PER_MTOK", "0.3567"
 # the cache TTL: the payback gauges are recomputed at most every 60 s by
 # payback_loop, never inline in the /metrics handler.
 GPU_COST_EUR = float(os.environ.get("GPU_COST_EUR", "600"))
-PROMETHEUS_URL = os.environ.get("PROMETHEUS_URL", "http://<PROMETHEUS_IP>:9090")
+PROMETHEUS_URL = os.environ.get("PROMETHEUS_URL", "http://127.0.0.1:9090")
 PAYBACK_REFRESH = 60.0
 
 # RLock so the SIGTERM handler can flush while a poll is in its critical
