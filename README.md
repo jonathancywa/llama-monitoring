@@ -1,6 +1,6 @@
 # llama.cpp monitoring on « tower » — permanent token counters, Prometheus, Grafana and Home Assistant
 
-**Document written on 15 December 2026, updated on 17 December 2026** (meter.py v5.1 + 3-day GPU payback, "formatted" k/M/Md sensors of the HA integration installed via the Home Assistant Marketplace (GitHub mirror), Gitea/GitHub release automation, **llama-tokmeter automatic update chain (§3.7)**, Unraid templates). All data was re-checked live on *tower* (Unraid server, `<TOWER_LAN_IP>`) on 14–16/12/2026 (UTC): scripts, configurations, containers (`docker inspect`) and live metrics. Metrics snapshot: **2026-12-16T00:22:09Z**.
+**Document written on 15 December 2026, updated on 18 December 2026** (meter.py **v6**: multi-backend llama.cpp + maya with automatic backend detection, neutral `ai:*` metric prefix, `ai:backend` gauge; v5.1 + 3-day GPU payback, "formatted" k/M/Md sensors of the HA integration installed via the Home Assistant Marketplace (GitHub mirror), Gitea/GitHub release automation, **llama-tokmeter automatic update chain (§3.7)**, Unraid templates). All data was re-checked live on *tower* (Unraid server, `<TOWER_LAN_IP>`) on 14–16/12/2026 (UTC): scripts, configurations, containers (`docker inspect`) and live metrics. Metrics snapshot: **2026-12-16T00:22:09Z**.
 
 ## 1. Executive summary
 
@@ -105,7 +105,7 @@ Live value at the snapshot (2026-12-14T23:29Z, boot of 14/12 19:46Z): `prompt_to
 ---
 ## 3. How each component works
 
-### 3.1 llama-tokmeter (`meter.py` v4) — the heart of the setup
+### 3.1 llama-tokmeter (`meter.py` v6) — the heart of the setup
 
 Container `llama-tokmeter`: image `python:3.12-alpine`, IP **<TOKMETER_IP>** on br1.5, `meter.py` bind-mounted read-only at `/meter.py:ro`, state directory `/state` → `/mnt/user/appdata/llama-tokmeter/state/`. Command: `python /meter.py`. Python **stdlib only** (no dependencies). Live script: `/mnt/user/appdata/llama-tokmeter/meter.py` (**v4**, 22.8 KB, deployed on 15/12/2026). Docker log limits set by the template: `--log-opt max-size=50m --log-opt max-file=1`.
 
@@ -121,21 +121,24 @@ Metrics exposed by the meter:
 
 | Metric | Type | Content |
 |---|---|---|
-| `llamacpp:prompt_tokens_permanent_total` | counter | cumulative uncached input tokens since meter install (survives restarts) |
-| `llamacpp:tokens_predicted_permanent_total` | counter | cumulative generated tokens |
-| `llamacpp:prompt_tokens_cached_permanent_total` | counter | cumulative cached input tokens (added in v2) |
-| `llamacpp:money_saved_eur_total` | counter | avoided API equivalent in EUR (v3, derived) |
-| `llamacpp:all_tokens_permanent_total` | counter | sum of the three permanent counters (v3, derived) |
-| `llamacpp:input_tokens_permanent_total` | counter | **all** input tokens = prompt + cached (v4 alias, derived) |
-| `llamacpp:output_tokens_permanent_total` | counter | clearer alias of `tokens_predicted_permanent_total` (v4, derived) |
-| `llamacpp:gpu_payback_days_24h` | gauge | days to amortize the GPU at the last-24-hours savings rate (**v4**, see §3.6; −1 = unknown/not profitable) |
-| `llamacpp:gpu_payback_days_3d` | gauge | days to amortize the GPU at the last-3-days savings rate (**v5.1**, §3.6; −1 = unknown/not profitable) |
-| `llamacpp:gpu_payback_days_7d` | gauge | same, 7-day average (**v4**, §3.6; −1 until enough history) |
-| `llamacpp:server_state` | gauge | live llama.cpp server state: 0 = idle, 1 = prompt processing, 2 = generating, −1 = unknown (**v5**) |
-| `llamacpp:avg_tokens_per_day_3d` | gauge | average permanent tokens per day over a rolling 3-day window (**v5**; −1 = unknown) |
-| `llamacpp:avg_money_eur_per_day_3d` | gauge | average EUR saved per day over a rolling 3-day window (**v5**; −1 = unknown) |
-| `llamacpp:cache_hit_ratio` | gauge | input-token cache hit rate = cached / (prompt + cached), 0..1 (**v5**; −1 if no input tokens yet) |
-| `llamacpp:tokmeter_up` | gauge | 1 if the last poll succeeded, 0 otherwise |
+| `ai:prompt_tokens_permanent_total` | counter | cumulative uncached input tokens since meter install (survives restarts) |
+| `ai:tokens_predicted_permanent_total` | counter | cumulative generated tokens |
+| `ai:prompt_tokens_cached_permanent_total` | counter | cumulative cached input tokens (added in v2) |
+| `ai:money_saved_eur_total` | counter | avoided API equivalent in EUR (v3, derived) |
+| `ai:all_tokens_permanent_total` | counter | sum of the three permanent counters (v3, derived) |
+| `ai:input_tokens_permanent_total` | counter | **all** input tokens = prompt + cached (v4 alias, derived) |
+| `ai:output_tokens_permanent_total` | counter | clearer alias of `tokens_predicted_permanent_total` (v4, derived) |
+| `ai:gpu_payback_days_24h` | gauge | days to amortize the GPU at the last-24-hours savings rate (**v4**, see §3.6; −1 = unknown/not profitable) |
+| `ai:gpu_payback_days_3d` | gauge | days to amortize the GPU at the last-3-days savings rate (**v5.1**, §3.6; −1 = unknown/not profitable) |
+| `ai:gpu_payback_days_7d` | gauge | same, 7-day average (**v4**, §3.6; −1 until enough history) |
+| `ai:server_state` | gauge | live backend server state: 0 = idle, 1 = prompt processing, 2 = generating, 3 = queued (maya), −1 = unknown (**v5**; maya mapping **v6**) |
+| `ai:avg_tokens_per_day_3d` | gauge | average permanent tokens per day over a rolling 3-day window (**v5**; −1 = unknown) |
+| `ai:avg_money_eur_per_day_3d` | gauge | average EUR saved per day over a rolling 3-day window (**v5**; −1 = unknown) |
+| `ai:cache_hit_ratio` | gauge | input-token cache hit rate = cached / (prompt + cached), 0..1 (**v5**; −1 if no input tokens yet) |
+| `ai:backend` | gauge | active inference backend: 0 = unknown, 1 = llama.cpp, 2 = maya (**v6**) |
+| `ai:tokmeter_up` | gauge | 1 if the last poll succeeded, 0 otherwise |
+
+(Since v6 the exposed prefix is the neutral `ai:` instead of `llamacpp:` — consumers such as the Home Assistant integration and the Grafana dashboard were adapted accordingly.)
 
 Behavior details:
 
@@ -145,6 +148,7 @@ Behavior details:
 - **v3**: the derived metrics (money, all_tokens) are computed **at render time** from the **rounded, exposed** values of the three counters — a consumer can therefore re-verify them exactly (`all_tokens` = exact sum of the three; money bit-identical to the Prometheus expression, measured gap `0.000e+00`).
 - **v4 (15/12/2026)**: input/output aliases + **GPU payback gauges** (§3.6), recomputed in the background every 60 s by a dedicated thread (`payback_loop`) querying the Prometheus API (`PROMETHEUS_URL`, default `http://<PROMETHEUS_IP>:9090`); the `/metrics` handler only **reads cached values** — a scrape can never wait on Prometheus nor crash. GPU cost: `GPU_COST_EUR` (default **600**). Backups: `meter.py.v1.bak`, `meter.py.v2.bak`, `meter.py.v3.bak`.
 - **v5 (16/12/2026)**: **live server state** (`llamacpp:server_state`: 0 idle / 1 prompt processing / 2 generating / −1 unknown), derived from `llamacpp:requests_processing` plus the inter-poll deltas of `prompt_tokens_total` and `n_decode_total` (live measurements on 16/12: the llama.cpp throughput gauges stay at 0 for a whole request and `tokens_predicted_total` only moves when the request completes — both unused); **rolling 3-day averages** (`avg_tokens_per_day_3d`, `avg_money_eur_per_day_3d`, window configurable via `AVG_WINDOW`, default `3d`, recomputed every 5 min by `average_loop` from the Prometheus history of the permanent counters — under-report until the window is fully filled); **cache hit ratio** (`cache_hit_ratio` = cached / (prompt + cached) over the permanent totals — the raw cached total has existed since v2 as `prompt_tokens_cached_permanent_total`). Validated live on 2026-12-16 (1→2→0 transitions observed during a real request). The default poll interval drops from 30 s to **5 s** (more responsive `server_state`) ; disk/log footprint stays small: `state.json` is only rewritten when a permanent total actually changed (existing behaviour) and the « totals updated » log is throttled to **1 line / 60 s** (`LOG_MIN_INTERVAL`), while a llama.cpp counter restart is always logged immediately.
+- **v6 (18/12/2026)**: **multi-backend** — llama.cpp (OpenMetrics body) and maya (JSON engine-status body) are both supported, with **automatic backend detection** per poll from the response format; `BACKEND=auto|llamacpp|maya` pins the backend (a mismatched body fails the poll and keeps the totals). Maya mapping: `totals.prompt_tokens` → prompt, `totals.reused` → cached, `totals.output_tokens` → output; `live.state` → `server_state` (idle→0, prefill/prompt_processing→1, decode/generating/writing→2, queued→3). The permanent engine (state.json, money, payback, averages, cache hit ratio) is unchanged and backend-agnostic. Exposed metrics moved to the neutral `ai:` prefix and a new `ai:backend` gauge reports the active engine. Offline tests: `meter/test_meter_v6.py` (8 scenarios) plus a live `/metrics` smoke test against a maya stub.
 - Clock: every log line is prefixed with a local ISO timestamp; totals are logged on every update, with the mention « (llama.cpp counter restarted) » when a reset is detected.
 
 ### 3.2 Prometheus
@@ -264,6 +268,7 @@ Since 2026-12-16 the repository carries a Gitea Actions pipeline (`.gitea/workfl
 | **2026-12-15 22:42:18Z** | **gitea** container deployed (§8): `gitea/gitea:latest` (**28.4.0**), <GITEA_IP>:3000 on br1.5, data `/mnt/user/appdata/gitea`, admin user `cywa`. Public repos `cywa/llama-monitoring` and `cywa/llama-meter-ha` created — anonymous HTTP clone verified (working source; the HA install would later go through the GitHub mirror, §7). Template `my-Gitea.xml`. |
 | **2026-12-15/16** | **HA integration `llama_meter` v1.0.0** (§7): developed, translated (FR/EN), pushed to Gitea (working source), replicated to the GitHub mirror `https://github.com/jonathancywa/llama-meter-ha`, installed via the Home Assistant **Marketplace** (HA 2026.11+, ex-HACS — GitHub repos only, §7); replaces the `rest:` sensors. Unraid templates updated/created: `my-llama-Tokmeter.xml` (GPU_COST_EUR, PROMETHEUS_URL, log-opt), `my-Gitea.xml`, `my-fwupd-arc.xml`, `my-xestrata-lab.xml` (§6.7). |
 | **2026-12-16 00:22:09Z** | Documentation snapshot (§9.6): money **€1.1269**, 24 h payback **1,262.76 d**, 7 d **−1**. Update of this documentation (v4, Gitea, HA, templates). |
+| **2026-12-18** | **meter.py v6**: multi-backend (llama.cpp + maya), automatic backend detection, neutral `ai:*` metric prefix, `ai:backend` gauge, `BACKEND` env var; Home Assistant integration adapted. Branch `feature/multi-backend` merged to main, tagged `v6.0.0`. |
 | **2026-12-17** | **meter.py v5.1**: third payback gauge `llamacpp:gpu_payback_days_3d` (3-day window = 259,200 s, same computation as the 24 h / 7 d ones, §3.6). On the Home Assistant `llama_meter` integration side: six "(formatted)" sensors (readable string state, adaptive k/M/Md unit) + "GPU payback (3 d)" entity. Container still to deploy (tag `v5.1.0` → kaniko image → Unraid template); end-to-end verification to record after deployment. |
 | **2026-12-17** | **v5.1.0 deployed** (registry digest `11a13f22…`) via the new **automatic update chain** (§3.7): script `/boot/config/scripts/update-tokmeter.sh` + 15-min cron reinstalled at boot via `/boot/config/go` + CI `deploy` job (ed25519 forced-command key, Gitea secret `DEPLOY_SSH_KEY`). Counters **preserved with no reset** (money €2.3745, 135,446,190 tokens), Unraid labels + IP `.50` + Prometheus scrape intact. Minor incident during bring-up: the docker CLI did not accept `--mac` (→ `--mac-address`, handled by detection); service restored ~40 s on the old image pending the fix. |
 
