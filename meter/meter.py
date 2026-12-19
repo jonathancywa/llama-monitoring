@@ -143,16 +143,31 @@ avg_tokens_3d = -1.0
 avg_money_3d = -1.0
 avg_warned = False  # v3-style dedup: warn once per failure episode
 
-# maya live.state -> server_state mapping (v6). Anything else yields -1
-# (unknown) for the llamacpp-compatible enum.
+# maya server_state mapping (v6.1). Maya's live.state has three values
+# (idle / reading / generating) plus a free-form live.phase while generating
+# (e.g. "thinking", "tools") and a reload block while the context reloads;
+# queued requests are signalled by live.queued > 0. Mapping onto the
+# llamacpp-compatible enum, extended with maya-specific codes:
+#   0 = idle, 1 = reading the prompt, 2 = writing,
+#   3 = queued (waiting requests), 4 = thinking (generating, phase "thinking"),
+#   5 = writing a tool call (generating, phase "tools"),
+#   6 = reloading the context, -1 = unknown.
 MAYA_STATES = {
     "idle": 0.0,
     "queued": 3.0,
+    "reading": 1.0,
     "prefill": 1.0,
     "prompt_processing": 1.0,
     "decode": 2.0,
     "generating": 2.0,
     "writing": 2.0,
+}
+# maya live.phase (while generating) -> more precise code.
+MAYA_PHASES = {
+    "thinking": 4.0,
+    "reasoning": 4.0,
+    "tools": 5.0,
+    "tool": 5.0,
 }
 
 
@@ -245,20 +260,31 @@ def maya_snapshot(body):
     return raw_p, raw_d, raw_c, active, phase
 
 
-def derive_server_state_maya(live_state, active):
-    """Map a maya live state onto the llama.cpp-compatible server_state enum.
+def derive_server_state_maya(live_state, active, phase=None, queued=0,
+                             reloading=False):
+    """Map a maya live state onto the extended server_state enum (v6.1).
 
-    0 = idle, 1 = prompt processing, 2 = generating, 3 = queued,
+    0 = idle, 1 = reading the prompt, 2 = writing, 3 = queued, 4 = thinking,
+    5 = writing a tool call, 6 = reloading the context,
     -1 = unknown (state not exposed / unreachable; last value kept).
     """
+    if reloading:
+        return 6.0
     if live_state is None:
         return -1.0 if not active else 1.0
     if live_state == "idle":
-        return 0.0
+        # idle but requests waiting: queued wins over idle.
+        return 3.0 if queued and queued > 0 else 0.0
     mapped = MAYA_STATES.get(str(live_state).lower())
-    if mapped is not None:
-        return mapped
-    return 1.0 if active else -1.0
+    if mapped is None:
+        return 1.0 if active else -1.0
+    # While generating, the free-form phase refines the state (thinking,
+    # tool call, ...); unknown phases stay at "writing".
+    if mapped == 2.0 and phase:
+        phase_code = MAYA_PHASES.get(str(phase).lower())
+        if phase_code is not None:
+            return phase_code
+    return mapped
 
 
 def derive_server_state(requests, d_prompt, d_decode, d_pred, prev_state):
@@ -459,13 +485,19 @@ def poll_once():
     if backend == "maya":
         try:
             raw_p, raw_d, raw_c, active, phase = maya_snapshot(body)
+            data = json.loads(body)
         except Exception as exc:
             if up:
                 log("poll failed: maya body parse (%r) — keeping totals" % exc)
             up = 0
             return
+        live = data.get("live") or {}
+        reload_block = data.get("reload") or {}
         server_state = derive_server_state_maya(
-            (json.loads(body).get("live") or {}).get("state"), active)
+            live.get("state"), active, phase=phase,
+            queued=int(live.get("queued") or 0),
+            reloading=bool(reload_block) and
+            str(reload_block.get("state") or "").lower() in ("waiting", "running"))
     else:
         try:
             raw_p = parse_counter(body, PROMPT_METRIC)
@@ -820,8 +852,10 @@ class MetricsHandler(BaseHTTPRequestHandler):
             "savings rate (-1 if unknown or non-positive)\n"
             "# TYPE %s gauge\n"
             "%s %r\n"
-            "# HELP %s Live backend server state: 0 = idle, 1 = prompt "
-            "processing, 2 = generating, 3 = queued (maya), -1 = unknown "
+            "# HELP %s Live backend server state: 0 = idle, 1 = reading the "
+            "prompt, 2 = writing, 3 = queued, 4 = thinking, 5 = writing a "
+            "tool call (4-6 are maya; 1-2 cover llama.cpp prompt processing / "
+            "generating), 6 = reloading the context (maya), -1 = unknown "
             "(last known value is kept while the backend is unreachable)\n"
             "# TYPE %s gauge\n"
             "%s %d\n"

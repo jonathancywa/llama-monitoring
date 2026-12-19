@@ -49,12 +49,22 @@ p2, d2, c2, active2, phase2 = m.maya_snapshot(MAYA_BODY_ACTIVE)
 assert active2 is True and phase2 == "decode" and d2 == 1400.0
 print("2. maya_snapshot OK")
 
-# 3. maya state mapping
+# 3. maya state mapping (v6.1 extended enum)
 assert m.derive_server_state_maya("idle", False) == 0.0
 assert m.derive_server_state_maya("decode", True) == 2.0
 assert m.derive_server_state_maya("queued", True) == 3.0
 assert m.derive_server_state_maya("prefill", True) == 1.0
 assert m.derive_server_state_maya(None, False) == -1.0
+# v6.1: reading, phases while generating, queued-while-idle, reload
+assert m.derive_server_state_maya("reading", True) == 1.0
+assert m.derive_server_state_maya("generating", True, phase="thinking") == 4.0
+assert m.derive_server_state_maya("generating", True, phase="tools") == 5.0
+assert m.derive_server_state_maya("generating", True, phase="weird") == 2.0
+assert m.derive_server_state_maya("generating", True) == 2.0
+assert m.derive_server_state_maya("idle", False, queued=2) == 3.0
+assert m.derive_server_state_maya("idle", False, queued=0) == 0.0
+assert m.derive_server_state_maya("idle", False, reloading=True) == 6.0
+assert m.derive_server_state_maya("reading", True, reloading=True) == 6.0
 print("3. derive_server_state_maya OK")
 
 # 4. pinned mode mismatch -> failure
@@ -102,10 +112,23 @@ assert m.state["permanent_prompt"] == 3410.0, m.state["permanent_prompt"]
 assert m.state["permanent_predicted"] == 955.0
 print("6. permanent totals + restart OK")
 
-# 7. maya server_state via poll
-m.fetch = lambda url: MAYA_BODY_ACTIVE
+# 7. maya server_state via poll (extended states)
+MAYA_GEN = json.loads(MAYA_BODY)
+MAYA_GEN["live"] = {"state": "generating", "queued": 0, "active": 1,
+                    "phase": "thinking"}
+m.fetch = lambda url: json.dumps(MAYA_GEN)
 m.poll_once()
-assert m.server_state == 2.0
+assert m.server_state == 4.0, "thinking phase must map to 4"
+MAYA_RELOAD = json.loads(MAYA_BODY)
+MAYA_RELOAD["reload"] = {"state": "running", "to": 300000}
+m.fetch = lambda url: json.dumps(MAYA_RELOAD)
+m.poll_once()
+assert m.server_state == 6.0, "reload must map to 6"
+MAYA_IDLE = json.loads(MAYA_BODY)
+MAYA_IDLE["live"]["queued"] = 1
+m.fetch = lambda url: json.dumps(MAYA_IDLE)
+m.poll_once()
+assert m.server_state == 3.0, "queued while idle must map to 3"
 print("7. maya server_state via poll OK")
 
 # 8. unrecognised body in auto mode -> failure, totals kept
