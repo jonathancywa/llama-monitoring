@@ -1,4 +1,4 @@
-"""llama-tokmeter v6 — permanent token counter with multi-backend auto-detection.
+"""llama-tokmeter v7 — permanent token counter with multi-source monitoring.
 
 Backends:
 - llama.cpp : OpenMetrics /metrics body, llamacpp:* raw counter names;
@@ -6,11 +6,20 @@ Backends:
               sections (totals.prompt_tokens / totals.reused /
               totals.output_tokens, live.state).
 
+v7 (2026-12-19): multi-source monitoring. LLAMA_METRICS_URLS accepts a
+comma-separated list of endpoints; the meter polls each one, auto-detects
+the backend per source, and CUMULATES the permanent totals across all
+sources. A single URL (LLAMA_METRICS_URL) still works unchanged (v6
+compat). New gauges ai:backends_count (number of distinct backends) and
+ai:backends_types (comma-separated list, e.g. "llamacpp,maya") report
+what is being monitored. The global server_state is the most active
+state among all sources (generating > prompt > queued > idle).
+
 The permanent-counter engine (deltas, state.json, money, GPU payback,
 rolling averages, cache hit ratio) is backend-agnostic. The backend is
-auto-detected per poll (metrics response format), overridable with
-BACKEND=llamacpp|maya. Exposed metrics use the neutral ai:* prefix;
-ai_backend reports the detected engine.
+auto-detected per source (metrics response format), overridable with
+BACKEND=llamacpp|maya (pins ALL sources). Exposed metrics use the
+neutral ai:* prefix.
 
 Python 3 stdlib only.
 """
@@ -33,9 +42,16 @@ POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "5"))
 # v6: the source URL can serve either an OpenMetrics body (llama.cpp) or a
 # JSON engine-status body (maya); the format is auto-detected. BACKEND can
 # pin the backend explicitly (llamacpp|maya), default "auto".
-METRICS_URL = os.environ.get(
-    "LLAMA_METRICS_URL", os.environ.get("METRICS_URL", "http://127.0.0.1:8080/metrics")
+# v7: LLAMA_METRICS_URLS (comma-separated) enables multi-source monitoring;
+# LLAMA_METRICS_URL (single) is kept for v6 compatibility. When both are
+# set, LLAMA_METRICS_URLS wins.
+_METRICS_URLS_RAW = os.environ.get(
+    "LLAMA_METRICS_URLS",
+    os.environ.get("LLAMA_METRICS_URL", os.environ.get("METRICS_URL",
+                                                 "http://127.0.0.1:8080/metrics")),
 )
+METRICS_URLS = [u.strip() for u in _METRICS_URLS_RAW.split(",") if u.strip()]
+MULTI_SOURCE = len(METRICS_URLS) > 1
 BACKEND_MODE = os.environ.get("BACKEND", "auto").strip().lower()
 PROM_URL = os.environ.get("PROM_URL", "http://127.0.0.1:9090")
 STATE_DIR = os.environ.get("STATE_DIR", ".")
@@ -71,6 +87,9 @@ BACKEND_METRIC = "ai:backend"
 # Numeric encoding of the backend for the ai_backend gauge:
 # 0 = unknown, 1 = llamacpp, 2 = maya.
 BACKEND_CODES = {"unknown": 0, "llamacpp": 1, "maya": 2}
+# v7 multi-source gauges:
+BACKENDS_COUNT_METRIC = "ai:backends_count"
+BACKENDS_TYPES_METRIC = "ai:backends_types"
 UP_METRIC = "ai:tokmeter_up"
 
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
@@ -134,6 +153,18 @@ backend = "unknown"
 # to compute the per-poll deltas that distinguish prompt processing from
 # generation (llama.cpp). None until the first successful poll.
 prev_poll = None
+# v7 multi-source state:
+# Per-source last raw counters (for per-poll deltas), keyed by URL:
+#   {url: (raw_prompt, raw_predicted, raw_decode_or_none)}
+prev_poll_by_url = {}
+# Per-source detected backend (for ai:backends_types), keyed by URL:
+backend_by_url = {}
+# Per-source server state (most active wins), keyed by URL:
+server_state_by_url = {}
+# Backends currently monitored (v7): derived from backend_by_url on each
+# successful poll; exposed as ai:backends_count / ai:backends_types.
+backends_count = 0
+backends_types = ""
 # Timestamp of the last "totals updated" log line (v5 log throttling).
 last_totals_log = 0.0
 # 3-day averages (v5): cached values recomputed by average_loop; -1 =
@@ -411,129 +442,162 @@ def seed_from_prom(raw_prompt, raw_pred, raw_cached=None):
                fmt(perm_p), fmt(perm_d), fmt(perm_c)))
 
 
-def poll_once():
-    global up, cached_seed_needed, cached_missing_logged, server_state, prev_poll
-    global last_totals_log, backend
+def poll_source(url):
+    """Poll one source URL and return (raw_p, raw_d, raw_c, backend, state, prev) or None on failure.
+
+    v7: each source is polled independently; the caller aggregates.
+    Returns a tuple ready for accumulation, or None if the poll failed.
+    """
+    global cached_missing_logged
     try:
-        body = fetch(METRICS_URL)
+        body = fetch(url)
     except Exception as exc:
-        if up:
-            log("poll failed: %r (keeping totals)" % exc)
-        up = 0
-        return
-    # v6: backend selection — pinned by BACKEND, else auto-detected from the
-    # body format. A pinned-but-mismatched body is a poll failure.
+        log("poll failed [%s]: %r (keeping totals)" % (url, exc))
+        return None
     detected = detect_backend(body)
     if BACKEND_MODE == "auto":
         if detected is None:
-            if up:
-                log("poll failed: unrecognised metrics body (not llama.cpp "
-                    "OpenMetrics nor maya JSON) — keeping totals")
-            up = 0
-            return
-        new_backend = detected
+            log("poll failed [%s]: unrecognised metrics body — keeping totals" % url)
+            return None
+        src_backend = detected
     else:
-        new_backend = BACKEND_MODE
-        if detected is not None and detected != new_backend:
-            log("poll failed: BACKEND pinned to %r but body looks like %r — "
-                "keeping totals" % (new_backend, detected))
-            up = 0
-            return
-        if detected is None and new_backend == "maya":
-            # A JSON body that does not parse as maya is a failure; an
-            # OpenMetrics body under maya pin is tolerated only if it parses
-            # (should not happen — maya always serves JSON).
-            if up:
-                log("poll failed: maya backend but body is not maya JSON — "
-                    "keeping totals")
-            up = 0
-            return
-    if new_backend != backend:
-        log("backend: %s -> %s (auto-detection)" % (backend, new_backend)
-            if BACKEND_MODE == "auto" else
-            "backend: %s -> %s (pinned)" % (backend, new_backend))
-        backend = new_backend
-        # Delta baselines are per backend; reset so the first poll after a
-        # switch cannot produce bogus deltas (permanent totals are kept).
-        prev_poll = None
-    if backend == "maya":
+        src_backend = BACKEND_MODE
+        if detected is not None and detected != src_backend:
+            log("poll failed [%s]: BACKEND pinned to %r but body looks like %r" % (url, src_backend, detected))
+            return None
+    if src_backend == "maya":
         try:
             raw_p, raw_d, raw_c, active, phase = maya_snapshot(body)
+            data = json.loads(body)
         except Exception as exc:
-            if up:
-                log("poll failed: maya body parse (%r) — keeping totals" % exc)
-            up = 0
-            return
-        server_state = derive_server_state_maya(
-            (json.loads(body).get("live") or {}).get("state"), active)
+            log("poll failed [%s]: maya body parse (%r)" % (url, exc))
+            return None
+        live = data.get("live") or {}
+        reload_block = data.get("reload") or {}
+        src_state = derive_server_state_maya(
+            live.get("state"), active, phase=phase,
+            queued=int(live.get("queued") or 0),
+            reloading=bool(reload_block) and
+            str(reload_block.get("state") or "").lower() in ("waiting", "running"))
+        return (raw_p, raw_d, raw_c, src_backend, src_state, None)
     else:
         try:
             raw_p = parse_counter(body, PROMPT_METRIC)
             raw_d = parse_counter(body, PREDICTED_METRIC)
         except Exception as exc:
-            if up:
-                log("poll failed: %r (keeping totals)" % exc)
-            up = 0
-            return
-        # Cached bucket is optional in the body: if the backend ever stops
-        # exposing it, freeze cached totals for this poll but keep
-        # prompt/predicted intact.
+            log("poll failed [%s]: %r" % (url, exc))
+            return None
         raw_c = None
         try:
             raw_c = parse_counter(body, CACHED_METRIC)
             cached_missing_logged = False
         except ValueError:
             if not cached_missing_logged:
-                log("WARN: %s not found in metrics body; cached totals "
-                    "frozen until it reappears" % CACHED_METRIC)
+                log("WARN: %s not found in metrics body [%s]; cached totals "
+                    "frozen until it reappears" % (CACHED_METRIC, url))
                 cached_missing_logged = True
-        # Live server state (v5): requests_processing plus the per-poll deltas
-        # of prompt_tokens_total and n_decode_total (and tokens_predicted_total
-        # as a fallback). If the requests gauge is missing the state goes to -1
-        # (unknown); when the backend is unreachable the poll fails earlier
-        # and the last known state is kept. The llama.cpp throughput gauges
-        # are NOT used: verified live they can stay at 0 for an entire request.
         raw_nd = parse_optional(body, N_DECODE_METRIC)
+        # Per-source delta for state derivation.
+        prev = prev_poll_by_url.get(url)
         d_prompt = 0.0
-        d_pred = 0.0
         d_decode = 0.0
-        if prev_poll is not None:
-            if raw_p >= prev_poll[0]:
-                d_prompt = raw_p - prev_poll[0]
-            if raw_d >= prev_poll[1]:
-                d_pred = raw_d - prev_poll[1]
-            if raw_nd is not None and raw_nd >= prev_poll[2]:
-                d_decode = raw_nd - prev_poll[2]
-        server_state = derive_server_state(
+        d_pred = 0.0
+        if prev is not None:
+            if raw_p >= prev[0]:
+                d_prompt = raw_p - prev[0]
+            if raw_nd is not None and raw_nd >= prev[2]:
+                d_decode = raw_nd - prev[2]
+        prev_d = prev[1] if prev is not None else raw_d
+        if raw_d >= prev_d:
+            d_pred = raw_d - prev_d
+        src_state = derive_server_state(
             parse_optional(body, REQUESTS_PROCESSING_METRIC),
-            d_prompt, d_decode, d_pred, server_state,
+            d_prompt, d_decode, d_pred, server_state_by_url.get(url, -1.0),
         )
-        prev_poll = (raw_p, raw_d, raw_nd if raw_nd is not None else
-                     (prev_poll[2] if prev_poll else 0.0))
+        new_prev = (raw_p, raw_d, raw_nd if raw_nd is not None else (prev[2] if prev else 0.0))
+        return (raw_p, raw_d, raw_c, src_backend, src_state, new_prev)
+
+
+def poll_once():
+    """Poll all configured sources and accumulate the permanent totals (v7)."""
+    global up, cached_seed_needed, cached_missing_logged, server_state, prev_poll
+    global last_totals_log, backend, backends_count, backends_types
+    global prev_poll_by_url, backend_by_url, server_state_by_url
+
+    results = []
+    for url in METRICS_URLS:
+        r = poll_source(url)
+        if r is not None:
+            results.append((url, r))
+
+    if not results:
+        if up:
+            log("poll failed: no source reachable (keeping totals)")
+        up = 0
+        return
+
     up = 1
+    # Aggregate: sum raw counters across sources, most-active state wins.
+    # Priority: generating/thinking/tool(5) > prompt(4) > queued/reload(3) > idle(2) > unknown(1).
+    STATE_PRIORITY = {2.0: 5, 1.0: 4, 3.0: 3, 0.0: 2, -1.0: 1, 4.0: 5, 5.0: 5, 6.0: 3}
+    total_raw_p = 0.0
+    total_raw_d = 0.0
+    total_raw_c = 0.0
+    any_raw_c = False
+    best_state = -1.0
+    best_priority = -1
+    detected_backends = set()
+
+    for url, (raw_p, raw_d, raw_c, src_backend, src_state, new_prev) in results:
+        total_raw_p += raw_p
+        total_raw_d += raw_d
+        if raw_c is not None:
+            total_raw_c += raw_c
+            any_raw_c = True
+        backend_by_url[url] = src_backend
+        detected_backends.add(src_backend)
+        server_state_by_url[url] = src_state
+        if new_prev is not None:
+            prev_poll_by_url[url] = new_prev
+        prio = STATE_PRIORITY.get(src_state, 0)
+        if prio > best_priority:
+            best_priority = prio
+            best_state = src_state
+
+    # Clean up URLs no longer configured.
+    for url in list(prev_poll_by_url):
+        if url not in METRICS_URLS:
+            del prev_poll_by_url[url]
+            backend_by_url.pop(url, None)
+            server_state_by_url.pop(url, None)
+
+    server_state = best_state
+    backend = sorted(detected_backends)[0] if len(detected_backends) == 1 else "mixed"
+    backends_count = len(detected_backends)
+    backends_types = ",".join(sorted(detected_backends))
+
+    if MULTI_SOURCE:
+        log("sources: %d up, backends: %s, state: %s" % (len(results), backends_types, int(server_state)))
+
     with LOCK:
         if not state["seeded"]:
-            seed_from_prom(raw_p, raw_d, raw_c)
+            seed_from_prom(total_raw_p, total_raw_d, total_raw_c if any_raw_c else None)
             return
-        # Delta per metric: normal increase, or the whole new (post-restart)
-        # value if the raw counter went backwards (engine restarted).
-        if raw_p >= state["last_prompt"]:
-            dp = raw_p - state["last_prompt"]
+        if total_raw_p >= state["last_prompt"]:
+            dp = total_raw_p - state["last_prompt"]
         else:
-            dp = raw_p
-        if raw_d >= state["last_predicted"]:
-            dd = raw_d - state["last_predicted"]
+            dp = total_raw_p
+        if total_raw_d >= state["last_predicted"]:
+            dd = total_raw_d - state["last_predicted"]
         else:
-            dd = raw_d
+            dd = total_raw_d
         perm_p = state["permanent_prompt"] + dp
         perm_d = state["permanent_predicted"] + dd
-        # Totals never decrease.
         perm_p = max(perm_p, state["permanent_prompt"])
         perm_d = max(perm_d, state["permanent_predicted"])
-        # Cached bucket: one-time migration seeding (old state files), else the
-        # same delta/reset logic as the other two metrics.
         seed_c = None
         perm_c = state["permanent_cached"]
+        raw_c = total_raw_c if any_raw_c else None
         if raw_c is not None:
             if cached_seed_needed:
                 try:
@@ -542,7 +606,7 @@ def poll_once():
                 except Exception as exc:
                     log("seed: prometheus query failed for %s (%r), using raw "
                         "value" % (CACHED_METRIC, exc))
-                perm_c = raw_c if seed_c is None else max(seed_c, raw_c)
+                    perm_c = raw_c if seed_c is None else max(seed_c, raw_c)
             else:
                 if raw_c >= state["last_cached"]:
                     dc = raw_c - state["last_cached"]
@@ -554,19 +618,19 @@ def poll_once():
             perm_p != state["permanent_prompt"]
             or perm_d != state["permanent_predicted"]
             or perm_c != state["permanent_cached"]
-            or raw_p != state["last_prompt"]
-            or raw_d != state["last_predicted"]
+            or total_raw_p != state["last_prompt"]
+            or total_raw_d != state["last_predicted"]
             or (raw_c is not None and raw_c != state["last_cached"])
         )
         if changed:
             restarted = (
-                raw_p < state["last_prompt"]
-                or raw_d < state["last_predicted"]
+                total_raw_p < state["last_prompt"]
+                or total_raw_d < state["last_predicted"]
                 or (raw_c is not None and raw_c < state["last_cached"])
             )
             state.update({
-                "last_prompt": raw_p,
-                "last_predicted": raw_d,
+                "last_prompt": total_raw_p,
+                "last_predicted": total_raw_d,
                 "permanent_prompt": perm_p,
                 "permanent_predicted": perm_d,
                 "last_cached": raw_c if raw_c is not None
@@ -581,8 +645,6 @@ def poll_once():
                        fmt(seed_c) if seed_c is not None else "n/a",
                        fmt(perm_c)))
             save_state_locked()
-            # Log throttling (v5): at most one "totals updated" line per
-            # LOG_MIN_INTERVAL seconds; restarts are always logged.
             now = time.time()
             if restarted or now - last_totals_log >= LOG_MIN_INTERVAL:
                 last_totals_log = now
@@ -781,6 +843,8 @@ class MetricsHandler(BaseHTTPRequestHandler):
             at3 = avg_tokens_3d
             am3 = avg_money_3d
             bk = backend
+            bc = backends_count
+            bt = backends_types
         body = (
             "# HELP %s Cumulative prompt tokens since meter install "
             "(survives restarts)\n"
@@ -843,6 +907,14 @@ class MetricsHandler(BaseHTTPRequestHandler):
             "2 = maya (auto-detected from the metrics response)\n"
             "# TYPE %s gauge\n"
             "%s %d\n"
+            "# HELP %s Number of distinct backends currently monitored "
+            "(multi-source mode; 1 for single-source)\n"
+            "# TYPE %s gauge\n"
+            "%s %d\n"
+            "# HELP %s Comma-separated list of backend types monitored "
+            "(e.g. llamacpp, llamacpp,maya)\n"
+            "# TYPE %s gauge\n"
+            "%s %s\n"
             "# HELP %s 1 if meter loop is healthy\n"
             "# TYPE %s gauge\n"
             "%s %d\n"
@@ -868,6 +940,10 @@ class MetricsHandler(BaseHTTPRequestHandler):
                CACHE_HIT_RATIO_METRIC, cache_hit_ratio,
                BACKEND_METRIC, BACKEND_METRIC, BACKEND_METRIC,
                BACKEND_CODES.get(bk, 0),
+               BACKENDS_COUNT_METRIC, BACKENDS_COUNT_METRIC, BACKENDS_COUNT_METRIC,
+               bc,
+               BACKENDS_TYPES_METRIC, BACKENDS_TYPES_METRIC, BACKENDS_TYPES_METRIC,
+               bt if bt else "none",
                UP_METRIC, UP_METRIC, UP_METRIC, u)
         ).encode("utf-8")
         self.send_response(200)
