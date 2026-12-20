@@ -92,7 +92,7 @@ BACKENDS_COUNT_METRIC = "ai:backends_count"
 BACKENDS_TYPES_METRIC = "ai:backends_types"
 UP_METRIC = "ai:tokmeter_up"
 # v7.1: meter version exposed as an info metric (gauge with a version label).
-VERSION = "7.1.0"
+VERSION = "7.1.2"
 VERSION_METRIC = "ai:tokmeter_version"
 
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
