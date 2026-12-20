@@ -91,6 +91,9 @@ BACKEND_CODES = {"unknown": 0, "llamacpp": 1, "maya": 2}
 BACKENDS_COUNT_METRIC = "ai:backends_count"
 BACKENDS_TYPES_METRIC = "ai:backends_types"
 UP_METRIC = "ai:tokmeter_up"
+# v7.1: meter version exposed as an info metric (gauge with a version label).
+VERSION = "7.1.0"
+VERSION_METRIC = "ai:tokmeter_version"
 
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
 AVG_REFRESH = 300.0  # recompute the 3-day averages at most every 5 min
@@ -943,6 +946,10 @@ class MetricsHandler(BaseHTTPRequestHandler):
             "(e.g. llamacpp, llamacpp,maya)\n"
             "# TYPE %s gauge\n"
             "%s %s\n"
+            "# HELP %s Meter version (info metric: value is always 1, the "
+            "version is in the label)\n"
+            "# TYPE %s gauge\n"
+            "%s{version=\"%s\"} 1\n"
             "# HELP %s 1 if meter loop is healthy\n"
             "# TYPE %s gauge\n"
             "%s %d\n"
@@ -972,6 +979,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
                bc,
                BACKENDS_TYPES_METRIC, BACKENDS_TYPES_METRIC, BACKENDS_TYPES_METRIC,
                bt if bt else "none",
+               VERSION_METRIC, VERSION_METRIC, VERSION_METRIC, VERSION,
                UP_METRIC, UP_METRIC, UP_METRIC, u)
         ).encode("utf-8")
         self.send_response(200)
