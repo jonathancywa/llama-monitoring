@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>llama-tokmeter</Name>
-  <Repository><REGISTRY_IP>:5000/llama-tokmeter:v5.0.1</Repository>
+  <Repository><REGISTRY_IP>:5000/llama-tokmeter:v7.0.0</Repository>
   <Registry>http://<REGISTRY_IP>:5000</Registry>
   <Network>br1.5</Network>
   <ExtraNetworks/>
@@ -12,7 +12,7 @@
   <Support/>
   <Project/>
   <ReadMe/>
-  <Overview>Permanent token counter ("tokmeter") for llama.cpp: polls the llama.cpp server's /metrics endpoint, accumulates counter deltas across llama.cpp restarts into /state/state.json, and re-exposes never-resetting totals on :9101. CI-built image (registry <REGISTRY_IP>:5000, repo cywa/llama-monitoring); tag pinned to v5.0.1 (a :latest tag also exists in the registry). meter.py is baked into the image (no bind mount). v5 adds llamacpp:server_state, llamacpp:avg_tokens_per_day_3d, llamacpp:avg_money_eur_per_day_3d and llamacpp:cache_hit_ratio on top of the v4 permanent counters (llamacpp:money_saved_eur_total, llamacpp:all_tokens_permanent_total, ...). Scraped by Prometheus (job llama-tokmeter, instance tower-llamacpp). Docs: /mnt/user/appdata/llama-tokmeter/README.md</Overview>
+  <Overview>Permanent token counter ("tokmeter") for llama.cpp and maya: polls one or more backend /metrics endpoints, accumulates counter deltas across restarts into /state/state.json, and re-exposes never-resetting totals on :9101. v7 adds multi-source monitoring: LLAMA_METRICS_URLS accepts a comma-separated list of endpoints; the meter polls each one, auto-detects the backend (llama.cpp or maya), and CUMULATES the permanent totals across all sources. New gauges ai:backends_count and ai:backends_types report what is monitored. CI-built image (registry <REGISTRY_IP>:5000, repo cywa/llama-monitoring); tag pinned to v7.0.0. meter.py is baked into the image (no bind mount). Scraped by Prometheus (job llama-tokmeter, instance tower-llamacpp). Docs: /mnt/user/appdata/llama-tokmeter/README.md</Overview>
   <Category>Network:Management Tools:</Category>
   <WebUI>http://<TOKMETER_IP>:9101/metrics</WebUI>
   <TemplateURL/>
@@ -25,7 +25,7 @@
   <DonateText/>
   <DonateLink/>
   <Requires/>
-  <Config Name="llama.cpp metrics URL" Target="LLAMA_METRICS_URL" Default="http://<LLAMACPP_IP>:8080/metrics" Mode="" Description="llama.cpp server /metrics endpoint to poll (tower-llamacpp)" Type="Variable" Display="always" Required="true" Mask="false">http://<LLAMACPP_IP>:8080/metrics</Config>
+  <Config Name="Backend metrics URL(s)" Target="LLAMA_METRICS_URLS" Default="http://<LLAMACPP_IP>:8080/metrics" Mode="" Description="One or more backend /metrics endpoints to poll, separated by commas. v7 supports multi-source monitoring: e.g. http://host1:8080/metrics,http://host2:8080/metrics. The meter auto-detects llama.cpp vs maya per source and cumulates totals. For a single endpoint, just put one URL here." Type="Variable" Display="always" Required="true" Mask="false">http://<LLAMACPP_IP>:8080/metrics</Config>
   <Config Name="Prometheus URL" Target="PROM_URL" Default="http://<PROMETHEUS_IP>:9090" Mode="" Description="Prometheus API, used only for one-time seeding of permanent totals" Type="Variable" Display="always" Required="true" Mask="false">http://<PROMETHEUS_IP>:9090</Config>
   <Config Name="State directory" Target="STATE_DIR" Default="/state" Mode="" Description="Container path of the persistent state directory (state.json); baked into the v5 image ENV, kept explicit here" Type="Variable" Display="advanced" Required="true" Mask="false">/state</Config>
   <Config Name="HTTP listen port" Target="PORT" Default="9101" Mode="" Description="In-container port the meter serves /metrics on (also baked into the v5 image ENV)" Type="Variable" Display="advanced" Required="true" Mask="false">9101</Config>
