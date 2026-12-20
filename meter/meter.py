@@ -874,6 +874,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
             bk = backend
             bc = backends_count
             bt = backends_types
+            detected_types = set(bt.split(",")) if bt else set()
         body = (
             "# HELP %s Cumulative prompt tokens since meter install "
             "(survives restarts)\n"
@@ -942,10 +943,11 @@ class MetricsHandler(BaseHTTPRequestHandler):
             "(multi-source mode; 1 for single-source)\n"
             "# TYPE %s gauge\n"
             "%s %d\n"
-            "# HELP %s Comma-separated list of backend types monitored "
-            "(e.g. llamacpp, llamacpp,maya)\n"
+            "# HELP %s Backend type info metric: value is always 1, the "
+            "type is in the label (one series per monitored backend type)\n"
             "# TYPE %s gauge\n"
-            "%s %s\n"
+            "%s{type=\"llamacpp\"} %d\n"
+            "%s{type=\"maya\"} %d\n"
             "# HELP %s Meter version (info metric: value is always 1, the "
             "version is in the label)\n"
             "# TYPE %s gauge\n"
@@ -977,8 +979,11 @@ class MetricsHandler(BaseHTTPRequestHandler):
                BACKEND_CODES.get(bk, 0),
                BACKENDS_COUNT_METRIC, BACKENDS_COUNT_METRIC, BACKENDS_COUNT_METRIC,
                bc,
-               BACKENDS_TYPES_METRIC, BACKENDS_TYPES_METRIC, BACKENDS_TYPES_METRIC,
-               bt if bt else "none",
+               BACKENDS_TYPES_METRIC, BACKENDS_TYPES_METRIC,
+               BACKENDS_TYPES_METRIC,
+               1 if "llamacpp" in detected_types else 0,
+               BACKENDS_TYPES_METRIC,
+               1 if "maya" in detected_types else 0,
                VERSION_METRIC, VERSION_METRIC, VERSION_METRIC, VERSION,
                UP_METRIC, UP_METRIC, UP_METRIC, u)
         ).encode("utf-8")
