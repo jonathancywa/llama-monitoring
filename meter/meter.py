@@ -25,6 +25,11 @@ lying. Logging becomes per-window (24h/3d/7d): one INFO line per fallback
 episode, one WARN per total-failure episode, one recovery line — a
 failing 7-day window can no longer mask the 24-hour one.
 
+v7.3 (2026-12-21): maya mapping fix — totals.prompt_tokens is the TOTAL
+prompt read (reused included); permanent_prompt no longer double-counts
+reused tokens (was deflating cache_hit_ratio and inflating
+money_saved_eur_total for the maya era).
+
 The permanent-counter engine (deltas, state.json, money, GPU payback,
 rolling averages, cache hit ratio) is backend-agnostic. The backend is
 auto-detected per source (metrics response format), overridable with
@@ -102,7 +107,7 @@ BACKENDS_COUNT_METRIC = "ai:backends_count"
 BACKENDS_TYPES_METRIC = "ai:backends_types"
 UP_METRIC = "ai:tokmeter_up"
 # v7.1: meter version exposed as an info metric (gauge with a version label).
-VERSION = "7.2.0"
+VERSION = "7.3.0"
 VERSION_METRIC = "ai:tokmeter_version"
 
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
@@ -292,18 +297,23 @@ def maya_snapshot(body):
     """Extract a backend-agnostic snapshot from a maya JSON body (v6).
 
     Returns (raw_p, raw_d, raw_c, active, phase) where:
-    - raw_p/raw_d/raw_c = cumulative prompt (uncached) / output / reused
-      (cached) token totals; maya resets them at engine restart, like
-      llama.cpp (same delta/reset logic applies);
+    - raw_p/raw_d/raw_c = cumulative prompt UNCACHED / output / reused
+      (cached) token totals; raw_p = prompt_tokens − reused (v7.3:
+      maya's totals.prompt_tokens is the TOTAL prompt read, reused
+      included); maya resets them at engine restart, like llama.cpp
+      (same delta/reset logic applies);
     - active = True when a request is in flight;
     - phase = maya's live.phase (or derived from state) or None.
     """
     data = json.loads(body)
     totals = data.get("totals") or {}
     live = data.get("live") or {}
-    raw_p = float(totals.get("prompt_tokens") or 0)
-    raw_d = float(totals.get("output_tokens") or 0)
+    # v7.3 fix: maya's totals.prompt_tokens is the TOTAL prompt read
+    # (reused included) — compute reused first, then the UNCACHED prompt,
+    # so permanent_prompt no longer double-counts cached tokens.
     raw_c = float(totals.get("reused") or 0)
+    raw_p = max(0.0, float(totals.get("prompt_tokens") or 0) - raw_c)
+    raw_d = float(totals.get("output_tokens") or 0)
     st = live.get("state")
     active = bool(live.get("active") or live.get("queued") or
                  (st is not None and st != "idle"))
