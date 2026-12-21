@@ -1,15 +1,21 @@
-"""Offline test for meter v6 multi-backend logic (no network)."""
+"""Offline test for meter v6/multi-backend and v7.3 payback logic (no network)."""
 import importlib.util
 import json
 import os
 import sys
 import tempfile
+import time
+import urllib.parse
 
 tmp = tempfile.mkdtemp()
 os.environ["STATE_DIR"] = tmp
 os.environ["PORT"] = "0"
-spec = importlib.util.spec_from_file_location(
-    "meter", "/home/user/llama-monitoring/meter/meter.py")
+MY_DIR = os.path.dirname(os.path.abspath(__file__))
+METER = os.path.join(MY_DIR, "meter.py")
+if not os.path.exists(METER):
+    # historical absolute path (CI container home)
+    METER = "/home/user/llama-monitoring/meter/meter.py"
+spec = importlib.util.spec_from_file_location("meter", METER)
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
@@ -137,5 +143,165 @@ m.up = 1
 m.poll_once()
 assert m.up == 0
 print("8. unknown body OK")
+
+# ---- v7.2: prom_query_nearest (scrape-hole fallback) + payback divisor ----
+
+def _prom_vector(series):
+    return json.dumps({"status": "success", "data": {
+        "resultType": "vector", "result": series}})
+
+def _prom_matrix(series):
+    return json.dumps({"status": "success", "data": {
+        "resultType": "matrix", "result": series}})
+
+def fake_prom(instant=None, samples=None):
+    """fetch() mock for prom_query_nearest: `instant` = (ts, value) served by
+    the exact /api/v1/query (None = empty answer, i.e. the requested instant
+    falls inside a hole); `samples` = [(ts, value), ...] served by
+    /api/v1/query_range (the nearest-sample candidates)."""
+    def _fetch(url):
+        parsed = urllib.parse.urlparse(url)
+        if parsed.path == "/api/v1/query":
+            if instant is None:
+                return json.dumps({"status": "success",
+                                   "data": {"result": []}})
+            ts, val = instant
+            return _prom_vector([{"metric": {}, "value": [ts, repr(val)]}])
+        if parsed.path == "/api/v1/query_range":
+            return _prom_matrix([{"metric": {},
+                                  "values": [[ts, repr(v)] for ts, v in
+                                             (samples or [])]}])
+        raise AssertionError("unexpected fetch url: %s" % url)
+    return _fetch
+
+# 9. fast path: a sample covers the requested instant -> unchanged behaviour
+T0 = 1766000000.0
+expr = m.MONEY_METRIC
+m.fetch = fake_prom(instant=(T0, 6.5))
+v, t, d = m.prom_query_nearest(expr, T0)
+assert (v, t, d) == (6.5, T0, None), (v, t, d)
+print("9. prom_query_nearest fast path OK")
+
+# 10. hole at the requested instant -> nearest sample (forward then
+# backward), and the young-series case (sample only AFTER the instant)
+m.fetch = fake_prom(instant=None, samples=[(T0 - 3 * 3600, 6.3),
+                                           (T0 + 2 * 3600, 6.9)])
+v, t, d = m.prom_query_nearest(expr, T0)
+assert (v, t, d) == (6.9, T0 + 2 * 3600, 2 * 3600.0), (v, t, d)
+m.fetch = fake_prom(instant=None, samples=[(T0 - 3600, 6.0),
+                                            (T0 + 5 * 3600, 7.0)])
+v, t, d = m.prom_query_nearest(expr, T0)
+assert (v, t, d) == (6.0, T0 - 3600, 3600.0), (v, t, d)
+m.fetch = fake_prom(instant=None, samples=[(T0 + 10.5 * 3600, 0.6747)])
+v, t, d = m.prom_query_nearest(expr, T0)
+assert (v, t, d) == (0.6747, T0 + 10.5 * 3600, 10.5 * 3600.0), (v, t, d)
+print("10. prom_query_nearest nearest-sample fallback OK")
+
+# 11. nothing at all (hole wider than the tolerance) -> raises, no lying
+m.fetch = fake_prom(instant=None, samples=[])
+try:
+    m.prom_query_nearest(expr, T0)
+    raise AssertionError("empty instant + empty range must raise")
+except ValueError:
+    pass
+print("11. prom_query_nearest hard failure OK")
+
+# 12. compute_payback: dynamic divisor over the real elapsed time +
+# per-window episodes (fallback INFO once, WARN once, recovery once)
+LOGS = []
+m.log = lambda msg: LOGS.append(msg)
+m.state.update({"seeded": True, "permanent_prompt": 0.0,
+                "permanent_cached": 0.0, "permanent_predicted": 0.0})
+# all current money held in output tokens -> deterministic own value
+m.state["permanent_predicted"] = 8.05e6 / m.PRICES_OUTPUT_PER_MTOK
+with m.LOCK:
+    own = m.current_money_locked()
+assert 8.04 < own < 8.06, own
+
+WINDOWS_SECS = (86400, 259200, 604800)
+
+def fake_payback_prom(instant_hits=None, fallbacks=None):
+    """fetch() mock for compute_payback, keyed by window length. instant_hits
+    = {secs: value} exact answers; fallbacks = {secs: [(ts, value), ...]}
+    nearest-sample candidates; windows absent from both answer empty."""
+    instant_hits = instant_hits or {}
+    fallbacks = fallbacks or {}
+
+    def _window(when):
+        n = time.time()
+        for secs in WINDOWS_SECS:
+            if abs((n - when) - secs) < 300:
+                return secs
+        return None
+
+    def _fetch(url):
+        parsed = urllib.parse.urlparse(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/api/v1/query":
+            w = _window(float(q["time"][0]))
+            if w in instant_hits:
+                return _prom_vector([{"metric": {},
+                                       "value": [q["time"][0],
+                                                 repr(instant_hits[w])]}])
+            return json.dumps({"status": "success",
+                               "data": {"result": []}})
+        if parsed.path == "/api/v1/query_range":
+            w = _window(float(q["start"][0]) + 43200.0)  # default max_back_s
+            return _prom_matrix([{"metric": {},
+                                  "values": [[ts, repr(val)] for ts, val in
+                                             fallbacks.get(w) or []]}])
+        raise AssertionError("unexpected fetch url: %s" % url)
+    return _fetch
+
+N0 = time.time()
+m.fetch = fake_payback_prom(
+    instant_hits={259200: own - 1.83},              # 3d healthy: exact answer
+    fallbacks={
+        86400: [(N0 - 86400 + 7200, own - 1.4)],   # hole -> fwd sample @ -22 h
+        604800: [(N0 - 604800 + 39600, 0.6747)],  # young series @ ~-6.54 d
+    })
+m.compute_payback()
+# 24h: rate = 1.4 EUR / (79200/86400) days -> real divisor, not the nominal
+# 24 h; expected payback = 600 * 79200 / (1.4 * 86400) ~= 392.9 days
+exp24 = 600.0 * 79200.0 / (1.4 * 86400.0)
+assert abs(m.payback_24h - exp24) < 1.0, (m.payback_24h, exp24)
+# 3d: exact hit -> nominal behaviour unchanged (divisor 3 days)
+assert abs(m.payback_3d - 600.0 / 0.61) < 1.0, m.payback_3d
+# 7d: young series -> rate over the ~6.5 days that really exist
+exp7 = 600.0 * 565200.0 / (86400.0 * (own - 0.6747))
+assert abs(m.payback_7d - exp7) < 1.0, (m.payback_7d, exp7)
+assert m.payback_status == {"24h": "fallback", "3d": "ok", "7d": "fallback"}, \
+    m.payback_status
+lines = [l for l in LOGS if "requête exacte vide" in l]
+assert len(lines) == 2 and any("24h" in l for l in lines) \
+    and any("7d" in l for l in lines), LOGS
+assert not [l for l in LOGS if "aucune donnée" in l], LOGS
+LOGS.clear()
+# same situation again: episode already open -> strictly zero new lines
+m.compute_payback()
+assert not [l for l in LOGS if "requête exacte vide" in l], LOGS
+assert m.payback_status["24h"] == "fallback", m.payback_status
+# everything healed: one recovery line per previously ailing window
+m.fetch = fake_payback_prom(instant_hits={86400: own - 1.3,
+                                          259200: own - 1.83,
+                                          604800: 0.6747})
+m.compute_payback()
+rec = [l for l in LOGS if "rétablie" in l]
+assert len(rec) == 2 and any("24h" in l for l in rec) \
+    and any("7d" in l for l in rec), LOGS
+assert m.payback_status == {"24h": "ok", "3d": "ok", "7d": "ok"}
+LOGS.clear()
+# meltdown: 24h and 7d lose every sample (exact + fallback) -> one WARN
+# each and -1 gauges, 3d keeps its healthy value
+m.fetch = fake_payback_prom(instant_hits={259200: own - 1.83})
+m.compute_payback()
+warn = [l for l in LOGS if "aucune donnée" in l]
+assert len(warn) == 2 and any("24h" in l for l in warn) \
+    and any("7d" in l for l in warn), LOGS
+assert m.payback_24h == -1.0 and m.payback_7d == -1.0
+assert abs(m.payback_3d - 600.0 / 0.61) < 1.0, m.payback_3d
+assert [m.payback_status[k] for k in ("24h", "3d", "7d")] == \
+    ["failed", "ok", "failed"], m.payback_status
+print("12. compute_payback dynamic divisor + per-window episodes OK")
 
 print("ALL TESTS PASSED")

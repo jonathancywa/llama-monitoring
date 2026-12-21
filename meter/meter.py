@@ -15,6 +15,16 @@ ai:backends_types (comma-separated list, e.g. "llamacpp,maya") report
 what is being monitored. The global server_state is the most active
 state among all sources (generating > prompt > queued > idle).
 
+v7.2 (2026-12-21): payback hardening against Prometheus data holes. The
+historical money lookups go through prom_query_nearest(): an empty
+exact-instant query falls back to the nearest sample within +/-12 h (one
+query_range call) and the savings rate is divided by the REAL elapsed
+time, so a fallback measures the window that actually exists (longer over
+a scrape hole, shorter for a young series) instead of reporting -1 or
+lying. Logging becomes per-window (24h/3d/7d): one INFO line per fallback
+episode, one WARN per total-failure episode, one recovery line — a
+failing 7-day window can no longer mask the 24-hour one.
+
 The permanent-counter engine (deltas, state.json, money, GPU payback,
 rolling averages, cache hit ratio) is backend-agnostic. The backend is
 auto-detected per source (metrics response format), overridable with
@@ -92,7 +102,7 @@ BACKENDS_COUNT_METRIC = "ai:backends_count"
 BACKENDS_TYPES_METRIC = "ai:backends_types"
 UP_METRIC = "ai:tokmeter_up"
 # v7.1: meter version exposed as an info metric (gauge with a version label).
-VERSION = "7.1.2"
+VERSION = "7.2.0"
 VERSION_METRIC = "ai:tokmeter_version"
 
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
@@ -140,11 +150,18 @@ up = 1  # gauge: 1 if the poll loop's last poll succeeded, 0 otherwise
 # GPU payback gauges (v4): cached values recomputed by payback_loop at most
 # every PAYBACK_REFRESH seconds; the /metrics handler only reads them, so a
 # slow or failing Prometheus can never stall or crash a scrape.
-# -1 = unknown (query failed/empty) or non-positive average savings rate.
+# -1 = unknown (query failed/empty, even via the nearest-sample fallback)
+# or non-positive average savings rate.
 payback_24h = -1.0
 payback_3d = -1.0
 payback_7d = -1.0
-payback_warned = False  # v3-style dedup: warn once per failure episode
+# Historical payback windows, as (label, window_seconds) — v7.2.
+PAYBACK_WINDOWS = (("24h", 86400), ("3d", 259200), ("7d", 604800))
+# Per-window logging state (v7.2), replacing the single v3-style
+# payback_warned flag: one window failing must not silence the others.
+# Last known status per window: "ok" (exact query answered), "fallback"
+# (nearest-sample fallback in use) or "failed" (no data at all).
+payback_status = {"24h": "ok", "3d": "ok", "7d": "ok"}
 # Live server state (v5): 0 = idle, 1 = prompt processing, 2 = generating,
 # -1 = unknown (backend unreachable or the state is not exposed).
 # Updated by poll_once on every poll; the /metrics handler only reads it.
@@ -381,6 +398,53 @@ def prom_query_at(expr, when):
             "prometheus returned no series for %r at t=%d" % (expr, int(when))
         )
     return sum(float(item["value"][1]) for item in result)
+
+
+def prom_query_nearest(expr, when, max_back_s=43200, max_fwd_s=43200):
+    """Prometheus value for `expr` at `when`, scrape-hole tolerant (v7.2).
+
+    Fast path first, unchanged: the exact instant query (prom_query_at)
+    answers immediately when a sample covers the requested instant. Only
+    when it comes back empty (the instant falls inside a scrape hole, or
+    the series is younger than the requested window) does a single
+    query_range over [when - max_back_s, when + max_fwd_s] (step 300 s)
+    hunt for the sample nearest to `when`; several series are summed per
+    timestamp first, exactly like the instant queries sum them. An empty
+    range still raises, like prom_query_at — no lying, the caller reports
+    the gauge as unknown.
+    Returns (value, t_actual, delta_s): t_actual is the timestamp the
+    value really belongs to (== `when` on the fast path, the nearest
+    sample's timestamp on fallback) and delta_s is |t_actual - when| (None
+    on the fast path), so the caller divides by the real elapsed time and
+    can report the fallback distance once per episode.
+    """
+    try:
+        return prom_query_at(expr, when), when, None
+    except Exception:
+        # Empty or failed exact query: hunt for the nearest sample before
+        # giving up — an unreachable Prometheus raises below as well.
+        pass
+    url = PROMETHEUS_URL + "/api/v1/query_range?" + urllib.parse.urlencode(
+        {"query": expr, "start": str(int(when - max_back_s)),
+         "end": str(int(when + max_fwd_s)), "step": "300"}
+    )
+    data = json.loads(fetch(url))
+    if data.get("status") != "success":
+        raise ValueError("prometheus status=%r" % data.get("status"))
+    result = (data.get("data") or {}).get("result") or []
+    # Sum all series per timestamp (usually one series), then keep the
+    # timestamp nearest to `when`.
+    by_ts = {}
+    for item in result:
+        for ts, val in item.get("values") or []:
+            by_ts[ts] = by_ts.get(ts, 0.0) + float(val)
+    if not by_ts:
+        raise ValueError(
+            "prometheus returned no series for %r within +/-%d s of t=%d"
+            % (expr, max(max_back_s, max_fwd_s), int(when))
+        )
+    ts_used = min(by_ts, key=lambda ts: abs(ts - when))
+    return by_ts[ts_used], float(ts_used), abs(float(ts_used) - when)
 
 
 def load_state():
@@ -712,56 +776,66 @@ def current_money_locked():
 def compute_payback():
     """Refresh the GPU payback gauges (v4; v5.1 adds the 3-day gauge). Never raises.
 
-    avg24 = (own current money - Prometheus money_saved_eur_total at
-             now-86400s) / 1  (EUR/day over the last 24 h)
-    avg3  = (own current money - Prometheus money_saved_eur_total at
-             now-259200s) / 3  (EUR/day averaged over the last 3 days)
-    avg7  = (own current money - Prometheus money_saved_eur_total at
-             now-604800s) / 7  (EUR/day averaged over the last 7 days)
-    payback_days = GPU_COST_EUR / avg if avg > 0 else -1.
-    A query error or empty result yields -1 for that gauge and logs a warning
-    (deduplicated v3-style: once per failure episode, plus on recovery).
+    Each window (24h/3d/7d, PAYBACK_WINDOWS) is measured between now and
+    the historical ai:money_saved_eur_total value looked up through
+    prom_query_nearest (v7.2 hardening):
+    rate = (own current money - money_saved at t_actual)
+           / ((now - t_actual) / 86400)  [EUR/day over the REAL elapsed time]
+    On the fast path t_actual is exactly the requested instant (now minus
+    the nominal window), so a healthy window keeps its v4/v5.1 behaviour;
+    when that instant falls inside a Prometheus scrape hole the nearest
+    sample within +/-12 h is used instead, measuring the window that
+    actually exists (a backward fallback measures longer, a forward one —
+    a series younger than the window — shorter) instead of reporting -1.
+    payback_days = GPU_COST_EUR / rate if rate > 0 else -1.
+    Logging is per-window and per-episode (v7.2): one INFO line when a
+    window enters fallback or recovers, one WARN when it has no data at
+    all — a failing window can no longer silence the others.
     """
-    global payback_24h, payback_3d, payback_7d, payback_warned
+    global payback_24h, payback_3d, payback_7d
     now = time.time()
     with LOCK:
         own = current_money_locked()
-    v24 = None
-    v3 = None
-    v7 = None
-    errors = []
-    try:
-        v24 = prom_query_at(MONEY_METRIC, now - 86400)
-    except Exception as exc:
-        errors.append("24h: %r" % exc)
-    try:
-        v3 = prom_query_at(MONEY_METRIC, now - 259200)
-    except Exception as exc:
-        errors.append("3d: %r" % exc)
-    try:
-        v7 = prom_query_at(MONEY_METRIC, now - 604800)
-    except Exception as exc:
-        errors.append("7d: %r" % exc)
-    if errors:
-        if not payback_warned:
-            log("WARN: payback query failed (%s); reporting %s=%s, %s=%s "
-                "and/or %s=%s until it succeeds again"
-                % ("; ".join(errors), PAYBACK_24H_METRIC, "-1",
-                   PAYBACK_3D_METRIC, "-1", PAYBACK_7D_METRIC, "-1"))
-        payback_warned = True
-    elif payback_warned:
-        log("payback: prometheus queries recovered")
-        payback_warned = False
-    avg24 = (own - v24) / 1.0 if v24 is not None else None
-    avg3 = (own - v3) / 3.0 if v3 is not None else None
-    avg7 = (own - v7) / 7.0 if v7 is not None else None
-    p24 = GPU_COST_EUR / avg24 if avg24 is not None and avg24 > 0 else -1.0
-    p3 = GPU_COST_EUR / avg3 if avg3 is not None and avg3 > 0 else -1.0
-    p7 = GPU_COST_EUR / avg7 if avg7 is not None and avg7 > 0 else -1.0
+    new_gauges = {}
+    for label, seconds in PAYBACK_WINDOWS:
+        try:
+            v, t_used, delta_s = prom_query_nearest(
+                MONEY_METRIC, now - seconds)
+        except Exception as exc:
+            # Total failure for THIS window only: even the nearest-sample
+            # fallback found nothing (or Prometheus is unreachable).
+            new_gauges[label] = -1.0
+            if payback_status[label] != "failed":
+                log("WARN: payback %s: aucune donnée Prometheus, même en "
+                    "repli plus proche échantillon (%r); jauge à -1 jusqu'au "
+                    "rétablissement" % (label, exc))
+            payback_status[label] = "failed"
+            continue
+        elapsed_s = now - t_used
+        if elapsed_s <= 0.0:
+            # Defensive: never divide by a non-positive elapsed time.
+            new_gauges[label] = -1.0
+            if payback_status[label] != "failed":
+                log("WARN: payback %s: échantillon dans le futur (t=%s > "
+                    "now=%s); jauge à -1" % (label, int(t_used), int(now)))
+            payback_status[label] = "failed"
+            continue
+        rate = (own - v) / (elapsed_s / 86400.0)
+        new_gauges[label] = GPU_COST_EUR / rate if rate > 0 else -1.0
+        status = "ok" if delta_s is None else "fallback"
+        if status != payback_status[label]:
+            if status == "fallback":
+                log("payback %s: requête exacte vide, échantillon à %.0f min, "
+                    "mesure sur %.1f h"
+                    % (label, delta_s / 60.0, elapsed_s / 3600.0))
+            else:
+                log("payback %s: requête exacte rétablie, mesure nominale "
+                    "sur %.0f h" % (label, seconds / 3600.0))
+            payback_status[label] = status
     with LOCK:
-        payback_24h = p24
-        payback_3d = p3
-        payback_7d = p7
+        payback_24h = new_gauges["24h"]
+        payback_3d = new_gauges["3d"]
+        payback_7d = new_gauges["7d"]
 
 
 def payback_loop():
