@@ -135,6 +135,7 @@ Metrics exposed by the meter:
 | `ai:avg_tokens_per_day_3d` | gauge | average permanent tokens per day over a rolling 3-day window (**v5**; −1 = unknown) |
 | `ai:avg_money_eur_per_day_3d` | gauge | average EUR saved per day over a rolling 3-day window (**v5**; −1 = unknown) |
 | `ai:cache_hit_ratio` | gauge | input-token cache hit rate = cached / (prompt + cached), 0..1 (**v5**; −1 if no input tokens yet) |
+| `ai:cache_hit_ratio_24h` | gauge | input-token cache hit rate over the **last 24 h** (sliding window) = increase(cached[24h]) / increase(input[24h]) from the permanent counters via Prometheus (**v7.4**; −1 if no input tokens in the window or unknown) |
 | `ai:backend` | gauge | active inference backend: 0 = unknown, 1 = llama.cpp, 2 = maya (**v6**) |
 | `ai:backends_count` | gauge | number of distinct backends currently monitored (multi-source; 1 for single-source) (**v7**) |
 | `ai:backends_types` | gauge (info) | one series per monitored backend type, value 0/1, type in the `type` label (e.g. `ai:backends_types{type="maya"} 1`) (**v7**; info-metric format since **v7.1.1** — a plain string value broke the Prometheus parser) |
@@ -158,6 +159,7 @@ Behavior details:
 - **v7.1.1 (20/12/2026)**: **fix** — `ai:backends_types` was first exposed as a gauge with a **string value** (e.g. `maya`), which broke the Prometheus parser (`strconv.ParseFloat: parsing "maya"`) and took the whole scrape **down** (no metric updated). It is now an **info metric** with a `type` label and 0/1 values (one series per type), which Prometheus parses correctly. Scrape health restored.
 - **v7.1.2 (20/12/2026)**: **fix** — the `VERSION` constant was not bumped in v7.1.1, so the meter still reported `7.1.0` in its version label. Bumped to `7.1.2`.
 - **v7.2 (21/12/2026)**: the **GPU payback** gauges now tolerate Prometheus gaps — when the exact 24 h/3 d/7 d-ago sample is missing, the meter falls back to the **nearest available sample** and divides by the **real elapsed time** (instead of assuming exactly 1/3/7 days), with **per-window warnings**. This keeps the payback figures meaningful across scrape outages (such as the v7.1.1 string-metric incident).
+- **v7.4 (21/12/2026)**: **24 h sliding-window cache hit ratio** — new gauge `ai:cache_hit_ratio_24h` = increase(cached[24h]) / increase(input[24h]), computed from the permanent counters via Prometheus (same pattern as the rolling averages, refreshed by `average_loop` every 5 min; the `/metrics` handler only reads the cached value). Unlike the lifetime `ai:cache_hit_ratio` it measures the **last 24 hours only**. 0..1, −1 = unknown (no input tokens in the window, or Prometheus query failed — warned once per failure episode). Window configurable via `CACHE_RATIO_WINDOW` (default `24h`).
 - Clock: every log line is prefixed with a local ISO timestamp; totals are logged on every update, with the mention « (llama.cpp counter restarted) » when a reset is detected.
 
 ### 3.2 Prometheus
@@ -725,7 +727,7 @@ USER_SCHEMA = vol.Schema(
 )
 ```
 
-The 12 known metrics are fixed in `const.py` (`ALL_METRICS`): `money_saved_eur_total`, `all_tokens_permanent_total`, `input_tokens_permanent_total`, `output_tokens_permanent_total`, `gpu_payback_days_24h`, `gpu_payback_days_3d`, `gpu_payback_days_7d`, `server_state`, `avg_tokens_per_day_3d`, `avg_money_eur_per_day_3d`, `cache_hit_ratio`, `tokmeter_up` ; two metrics derived locally (EUR/CHF rate, money in CHF) are added on the entity side. Manifest: `version 1.2.0`, `config_flow: true`, `iot_class: local_polling`, no external dependencies.
+The known metrics are fixed in `const.py` (`ALL_METRICS`): `money_saved_eur_total`, `all_tokens_permanent_total`, `input_tokens_permanent_total`, `output_tokens_permanent_total`, `gpu_payback_days_24h`, `gpu_payback_days_3d`, `gpu_payback_days_7d`, `server_state`, `avg_tokens_per_day_3d`, `avg_money_eur_per_day_3d`, `cache_hit_ratio`, `cache_hit_ratio_24h`, `tokmeter_up` (+ `backend`, `backends_count`, `backends_types`, `tokmeter_version` since v6/v7); two metrics derived locally (EUR/CHF rate, money in CHF) are added on the entity side. `config_flow: true`, `iot_class: local_polling`, no external dependencies.
 
 ### 6.10 Gitea — docker run command (equivalent of the `my-Gitea.xml` template)
 
@@ -789,6 +791,7 @@ A single « Llama Meter » device groups:
 | LLM tokens / day (3 d) | `llamacpp:avg_tokens_per_day_3d` | tok/day, `measurement` | **−1 → unavailable** ; meter **v5** required |
 | Money saved / day (3 d) | `llamacpp:avg_money_eur_per_day_3d` | €/day, `measurement` | **−1 → unavailable** ; meter **v5** required |
 | Prompt cache hit ratio | `llamacpp:cache_hit_ratio` | ratio 0..1, `measurement` | 0.967 = 96.7 % ; **−1 → unavailable** ; meter **v5** required |
+| Prompt cache hit ratio (24 h) | `ai:cache_hit_ratio_24h` | ratio 0..1, `measurement` | **sliding 24 h window** (meter **v7.4** required); **−1 → unavailable** |
 | Tokmeter online (binary sensor) | `llamacpp:tokmeter_up` | connectivity | `on` if value = 1 |
 
 Any metric missing from the endpoint makes the entity **unavailable** (None), never an error. Display names are defined in `custom_components/llama_meter/translations/` (FR and EN).

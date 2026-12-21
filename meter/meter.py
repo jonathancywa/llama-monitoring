@@ -30,6 +30,14 @@ prompt read (reused included); permanent_prompt no longer double-counts
 reused tokens (was deflating cache_hit_ratio and inflating
 money_saved_eur_total for the maya era).
 
+v7.4 (2026-12-21): 24 h sliding-window cache hit ratio. New gauge
+ai:cache_hit_ratio_24h = increase(cached[24h]) / increase(input[24h])
+(computed from the permanent counters via Prometheus, same pattern as
+the rolling averages, refreshed by average_loop every AVG_REFRESH s).
+Unlike the lifetime cache_hit_ratio it measures the LAST 24 hours only;
+0..1, -1 = unknown (no input tokens in the window or Prometheus query
+failed). Window fixed at 24 h (CACHE_RATIO_WINDOW).
+
 The permanent-counter engine (deltas, state.json, money, GPU payback,
 rolling averages, cache hit ratio) is backend-agnostic. The backend is
 auto-detected per source (metrics response format), overridable with
@@ -98,6 +106,9 @@ SERVER_STATE_METRIC = "ai:server_state"
 AVG_TOKENS_3D_METRIC = "ai:avg_tokens_per_day_3d"
 AVG_MONEY_3D_METRIC = "ai:avg_money_eur_per_day_3d"
 CACHE_HIT_RATIO_METRIC = "ai:cache_hit_ratio"
+# v7.4: sliding-window cache hit ratio (fixed 24 h window).
+CACHE_HIT_RATIO_24H_METRIC = "ai:cache_hit_ratio_24h"
+CACHE_RATIO_WINDOW = os.environ.get("CACHE_RATIO_WINDOW", "24h")
 BACKEND_METRIC = "ai:backend"
 # Numeric encoding of the backend for the ai_backend gauge:
 # 0 = unknown, 1 = llamacpp, 2 = maya.
@@ -107,7 +118,7 @@ BACKENDS_COUNT_METRIC = "ai:backends_count"
 BACKENDS_TYPES_METRIC = "ai:backends_types"
 UP_METRIC = "ai:tokmeter_up"
 # v7.1: meter version exposed as an info metric (gauge with a version label).
-VERSION = "7.3.0"
+VERSION = "7.4.0"
 VERSION_METRIC = "ai:tokmeter_version"
 
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
@@ -198,6 +209,12 @@ last_totals_log = 0.0
 avg_tokens_3d = -1.0
 avg_money_3d = -1.0
 avg_warned = False  # v3-style dedup: warn once per failure episode
+# 24 h sliding-window cache hit ratio (v7.4): cached value recomputed by
+# average_loop; -1 = unknown (query failed, or no input tokens in the
+# window). The handler only reads it so a slow Prometheus can never
+# stall a scrape.
+cache_ratio_24h = -1.0
+cache_ratio_warned = False  # v3-style dedup: warn once per failure episode
 
 # maya server_state mapping (v6.1). Maya's live.state has three values
 # (idle / reading / generating) plus a free-form live.phase while generating
@@ -873,6 +890,7 @@ def compute_averages():
     failure episode (v3-style dedup).
     """
     global avg_tokens_3d, avg_money_3d, avg_warned
+    global cache_ratio_24h, cache_ratio_warned
     m = re.fullmatch(r"(\d+(?:\.\d+)?)([dwm])", AVG_WINDOW)
     if m:
         days = float(m.group(1)) * {"d": 1.0, "w": 7.0, "m": 30.0}[m.group(2)]
@@ -906,6 +924,29 @@ def compute_averages():
         avg_warned = False
     avg_tokens_3d = v_tokens if v_tokens is not None else -1.0
     avg_money_3d = v_money if v_money is not None else -1.0
+    # v7.4: 24 h sliding-window cache hit ratio. Ratio of the cached and
+    # input token increases over the window; 0..1, -1 = unknown. No
+    # input tokens in the window (input increase <= 0) is a legitimate
+    # "nothing to measure" state, not an error: reported as -1 silently.
+    try:
+        inc_cached = prom_query(
+            "sum(increase(%s[%s]))" % (PERM_CACHED_METRIC, CACHE_RATIO_WINDOW)
+        )
+        inc_input = prom_query(
+            "sum(increase(%s[%s]))" % (INPUT_TOKENS_METRIC, CACHE_RATIO_WINDOW)
+        )
+        cache_ratio_24h = (
+            inc_cached / inc_input if inc_input > 0 else -1.0
+        )
+        if cache_ratio_warned:
+            log("cache ratio 24h: prometheus queries recovered")
+            cache_ratio_warned = False
+    except Exception as exc:
+        if not cache_ratio_warned:
+            log("WARN: 24h cache ratio query failed (%r); reporting "
+                "%s=-1 until it succeeds again" % (exc, CACHE_HIT_RATIO_24H_METRIC))
+        cache_ratio_warned = True
+        cache_ratio_24h = -1.0
 
 
 def average_loop():
@@ -953,6 +994,10 @@ class MetricsHandler(BaseHTTPRequestHandler):
             st = server_state
             input_total = pi + ci
             cache_hit_ratio = ci / input_total if input_total > 0 else -1.0
+            # 24 h sliding-window cache hit ratio (v7.4): cached value
+            # from compute_averages(); reading it here never touches the
+            # network.
+            chr24 = cache_ratio_24h
             at3 = avg_tokens_3d
             am3 = avg_money_3d
             bk = backend
@@ -1019,6 +1064,11 @@ class MetricsHandler(BaseHTTPRequestHandler):
             "cached / (uncached + cached), 0..1 (-1 if no input tokens yet)\n"
             "# TYPE %s gauge\n"
             "%s %r\n"
+            "# HELP %s Prompt cache hit ratio over the last %s (sliding "
+            "window): increase(cached) / increase(input), 0..1 (-1 if no "
+            "input tokens in the window or unknown)\n"
+            "# TYPE %s gauge\n"
+            "%s %r\n"
             "# HELP %s Active inference backend: 0 = unknown, 1 = llamacpp, "
             "2 = maya (auto-detected from the metrics response)\n"
             "# TYPE %s gauge\n"
@@ -1059,6 +1109,8 @@ class MetricsHandler(BaseHTTPRequestHandler):
                AVG_MONEY_3D_METRIC, am3,
                CACHE_HIT_RATIO_METRIC, CACHE_HIT_RATIO_METRIC,
                CACHE_HIT_RATIO_METRIC, cache_hit_ratio,
+               CACHE_HIT_RATIO_24H_METRIC, CACHE_RATIO_WINDOW,
+               CACHE_HIT_RATIO_24H_METRIC, CACHE_HIT_RATIO_24H_METRIC, chr24,
                BACKEND_METRIC, BACKEND_METRIC, BACKEND_METRIC,
                BACKEND_CODES.get(bk, 0),
                BACKENDS_COUNT_METRIC, BACKENDS_COUNT_METRIC, BACKENDS_COUNT_METRIC,

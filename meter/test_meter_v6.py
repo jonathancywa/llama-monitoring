@@ -49,8 +49,11 @@ assert m.detect_backend('{"foo": 1}') is None
 print("1. detect_backend OK")
 
 # 2. maya snapshot
+# v7.3: totals.prompt_tokens is the TOTAL prompt read (reused included);
+# raw_p = prompt_tokens - reused, floored at 0. This fixture has reused
+# (120000) > prompt_tokens (3200), so uncached is clamped to 0.
 p, d, c, active, phase = m.maya_snapshot(MAYA_BODY)
-assert (p, d, c, active, phase) == (3200.0, 850.0, 120000.0, False, None)
+assert (p, d, c, active, phase) == (0.0, 850.0, 120000.0, False, None)
 p2, d2, c2, active2, phase2 = m.maya_snapshot(MAYA_BODY_ACTIVE)
 assert active2 is True and phase2 == "decode" and d2 == 1400.0
 print("2. maya_snapshot OK")
@@ -95,17 +98,23 @@ assert m.up == 1 and m.backend == "maya", "auto switch to maya failed"
 print("5. auto-detection switch OK")
 
 # 6. permanent totals accumulate across backends (seeded state)
+# v7.3 fixture: maya prompt_tokens is the TOTAL prompt read (reused
+# included), so the fixture uses prompt_tokens > reused and permanent
+# prompt accumulates prompt_tokens - reused (uncached only).
 m.state.update({"seeded": True, "last_prompt": 3200.0, "last_predicted": 850.0,
                 "last_cached": 120000.0, "permanent_prompt": 3200.0,
                 "permanent_predicted": 850.0, "permanent_cached": 120000.0})
 MAYA_BODY2 = json.loads(MAYA_BODY)
-MAYA_BODY2["totals"]["prompt_tokens"] = 3400
-MAYA_BODY2["totals"]["reused"] = 120300
+MAYA_BODY2["totals"]["prompt_tokens"] = 122000   # total prompt read
+MAYA_BODY2["totals"]["reused"] = 120300          # cached portion
 MAYA_BODY2["totals"]["output_tokens"] = 950
 MAYA_BODY2_STR = json.dumps(MAYA_BODY2)
 m.fetch = lambda url: MAYA_BODY2_STR
 m.poll_once()
-assert m.state["permanent_prompt"] == 3400.0
+# uncached delta = (122000-120300) - (3200-3200 clamped raw of MAYA_BODY)
+# MAYA_BODY raw_p is clamped to 0 (reused > prompt_tokens in the fixture),
+# so the delta is 1700 - 0 = 1700 added to the seeded 3200.
+assert m.state["permanent_prompt"] == 4900.0, m.state["permanent_prompt"]
 assert m.state["permanent_predicted"] == 950.0
 assert m.state["permanent_cached"] == 120300.0
 # engine restart (counters go backwards) -> whole value added, never below
@@ -114,7 +123,7 @@ MAYA_BODY3["totals"] = {"prompt_tokens": 10, "reused": 0, "output_tokens": 5}
 MAYA_BODY3_STR = json.dumps(MAYA_BODY3)
 m.fetch = lambda url: MAYA_BODY3_STR
 m.poll_once()
-assert m.state["permanent_prompt"] == 3410.0, m.state["permanent_prompt"]
+assert m.state["permanent_prompt"] == 4910.0, m.state["permanent_prompt"]
 assert m.state["permanent_predicted"] == 955.0
 print("6. permanent totals + restart OK")
 
@@ -303,5 +312,67 @@ assert abs(m.payback_3d - 600.0 / 0.61) < 1.0, m.payback_3d
 assert [m.payback_status[k] for k in ("24h", "3d", "7d")] == \
     ["failed", "ok", "failed"], m.payback_status
 print("12. compute_payback dynamic divisor + per-window episodes OK")
+
+# ---------------------------------------------------------------------------
+# 13. v7.4: 24 h sliding-window cache hit ratio (compute_averages)
+# ---------------------------------------------------------------------------
+def fake_avg_prom(ratio_hits=None, fail=False):
+    """Answer the compute_averages instant queries from a dict keyed by
+    (metric, window). ratio_hits maps an expression fragment to a value."""
+    def _fetch(url):
+        if not url.startswith(m.PROM_URL):
+            raise AssertionError("unexpected fetch url: %s" % url)
+        if fail:
+            raise OSError("prometheus down")
+        q = dict(urllib.parse.parse_qsl(url.split("?", 1)[1]))
+        expr = q["query"]  # prom_query urlencodes the expression as "query"
+        if "[24h]" not in expr:
+            # averages queries use AVG_WINDOW (3d) — answer generically so
+            # they don't pollute this test's assertions.
+            return _prom_result(1.0)
+        if "cached" in expr:
+            return _prom_result(ratio_hits["cached"])
+        if "input" in expr:
+            return _prom_result(ratio_hits["input"])
+        raise AssertionError("unexpected expr: %s" % expr)
+    return _fetch
+
+# minimal instant-vector answer helper (only the [24h] queries are
+# asserted on; the AVG_WINDOW averages queries get a generic answer)
+def _prom_result(value):
+    import json as _json
+    return _json.dumps({"status": "success",
+                        "data": {"resultType": "vector",
+                                 "result": [{"metric": {},
+                                             "value": [0, repr(value)]}]}})
+
+m.fetch = fake_avg_prom(ratio_hits={"cached": 900000.0, "input": 1200000.0})
+LOGS.clear()
+m.compute_averages()
+assert abs(m.cache_ratio_24h - 0.75) < 1e-9, m.cache_ratio_24h
+assert m.cache_ratio_warned is False
+# empty window (no input tokens in the last 24 h) -> -1 silently
+m.fetch = fake_avg_prom(ratio_hits={"cached": 0.0, "input": 0.0})
+m.compute_averages()
+assert m.cache_ratio_24h == -1.0
+assert m.cache_ratio_warned is False
+assert not [l for l in LOGS if "cache ratio" in l], LOGS
+# prometheus failure -> one WARN, gauge -1; dedup holds until recovery
+m.fetch = fake_avg_prom(fail=True)
+m.compute_averages()
+assert m.cache_ratio_24h == -1.0 and m.cache_ratio_warned is True
+assert len([l for l in LOGS if "24h cache ratio query failed" in l]) == 1, LOGS
+LOGS.clear()
+m.compute_averages()
+assert len([l for l in LOGS if "24h cache ratio query failed" in l]) == 0, LOGS
+# recovery -> one "recovered" line
+good = fake_avg_prom(ratio_hits={"cached": 300.0, "input": 600.0})
+m.fetch = good
+m.compute_averages()
+assert abs(m.cache_ratio_24h - 0.5) < 1e-9, m.cache_ratio_24h
+assert m.cache_ratio_warned is False
+assert any("recovered" in l for l in LOGS), LOGS
+LOGS.clear()
+print("13. compute_averages 24h cache hit ratio OK")
 
 print("ALL TESTS PASSED")
