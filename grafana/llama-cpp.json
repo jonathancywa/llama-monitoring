@@ -456,6 +456,99 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "type": "stat",
+      "title": "Appelant en cours",
+      "description": "Attribution de l'appelant actif (llamacpp:caller_info : caller/detail/model en sous-texte) — « idle » si aucune série (fallback vector(0) mappé)",
+      "id": 13,
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "idle",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "idle", "color": "gray", "index": 0 },
+                "1": { "text": "actif", "color": "green", "index": 1 }
+              }
+            }
+          ],
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "gray", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "llamacpp:caller_info or label_replace(vector(0), \"caller\", \"idle\", \"\", \"\")",
+          "legendFormat": "{{caller}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "10 dernières requêtes",
+      "description": "Attribution des 10 dernières requêtes (llamacpp:caller_recent_info) — colonnes caller/detail/model/index, tri par index croissant",
+      "id": 14,
+      "gridPos": { "h": 6, "w": 16, "x": 8, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "cellHeight": "sm",
+        "footer": { "show": false, "reducer": ["sum"], "countRows": false, "fields": "" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "decimals": 0 },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "llamacpp:caller_recent_info",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true, "Value": true, "job": true, "instance": true },
+            "indexByName": {},
+            "renameByName": {}
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "fields": {},
+            "conversions": [{ "targetField": "index", "destinationType": "number" }]
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": { "sort": [{ "field": "index", "desc": false, "sort": "asc" }] }
+        }
+      ]
     }
   ]
 }

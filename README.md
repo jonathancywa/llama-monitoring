@@ -184,7 +184,7 @@ Behavior details:
 - Container `Grafana`, image `grafana/grafana:latest` (**13.4.0** verified via `/api/health`), IP **<GRAFANA_IP>:3000**, started on 2026-12-08T22:04:51Z (never restarted since).
 - Admin credentials set via env variables (`GF_SECURITY_ADMIN_USER`/`GF_SECURITY_ADMIN_PASSWORD`).
 - **File-based provisioning** (read-only mount of `/mnt/user/appdata/grafana-monitoring/provisioning`): provider `tower-monitoring`, folder « Tower Monitoring », path `/var/lib/grafana/dashboards` (→ `/mnt/user/appdata/grafana-monitoring/dashboards/`), **`updateIntervalSeconds: 30`** — any JSON file change is picked up in ≤ 30 s **without restarting Grafana** (that is how panels 11/12 were patched in place).
-- Dashboard **`llama.cpp - Tower LLM`** (uid `tower-llamacpp`, file `llama-cpp.json`, 12 panels):
+- Dashboard **`llama.cpp - Tower LLM`** (uid `tower-llamacpp`, file `llama-cpp.json`, 14 panels):
 
 | Panel | Type | Content |
 |---|---|---|
@@ -194,6 +194,7 @@ Behavior details:
 | 9 | timeseries | **« Cumulative tokens »** — **raw per-boot counters** (`llamacpp:prompt_tokens_total`, `llamacpp:tokens_predicted_total`): they reset on every restart. **Kept as-is on purpose** (« current boot » view). |
 | 11 | timeseries | **« Cumulative tokens (permanent) »** — the meter's permanent series, with **`spanNulls: true`** in `fieldConfig.defaults.custom` to chain micro-gaps (run2 addition, diff = exactly 1 line) |
 | 12 | stat | **« Money saved (total) »** — see §3.4 and §6.3 |
+| 13–14 | stat / table | **Attribution (v7.5.2)** — id 13 « Appelant en cours » (`llamacpp:caller_info`, repli `idle`), id 14 « 10 dernières requêtes » (`llamacpp:caller_recent_info`, transformations organize/convertFieldType/sortBy) ; resyncés dans le fichier du repo `grafana/llama-cpp.json` |
 
 ### 3.4 The « Money saved » panel (Grafana, id 12)
 
