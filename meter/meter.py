@@ -54,6 +54,10 @@ tail-read (byte offset kept in memory, bounded 2000-entry buffer) and the
 DB is queried at most every 15 s — both happen in the poll loop, the HTTP
 handler only reads cached results (same pattern as the payback gauges).
 
+v7.5.1 (2026-12-25): for openwebui-ui callers, the detail is the account's
+display name (pseudo, audit user.name) instead of the email; the email is
+kept as fallback when the account has no name.
+
 The permanent-counter engine (deltas, state.json, money, GPU payback,
 rolling averages, cache hit ratio) is backend-agnostic. The backend is
 auto-detected per source (metrics response format), overridable with
@@ -1097,6 +1101,9 @@ def _audit_add(entry):
         "timestamp": entry.get("timestamp"),
         "user_agent": entry.get("user_agent"),
         "email": user.get("email") if isinstance(user, dict) else None,
+        # v7.5.1: open-webui audit entries carry user.name (the account's
+        # display name / pseudo); kept for the openwebui-ui detail.
+        "name": user.get("name") if isinstance(user, dict) else None,
         "model_id": entry.get("model_id"),
         "input_tokens": usage.get("input_tokens"),
         "output_tokens": usage.get("output_tokens"),
@@ -1320,6 +1327,10 @@ def attribute_requests(requests, live):
                 caller = "opencode-cli"
             elif ua.startswith("mozilla"):
                 caller = "openwebui-ui"
+                # v7.5.1: for open-webui UI callers, prefer the account's
+                # display name (pseudo) over the email in the detail.
+                if best.get("name"):
+                    detail = best["name"]
             else:
                 # API UA (n8n and friends): refine through the n8n DB,
                 # fall back to n8n-api with the audit user as detail.
