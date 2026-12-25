@@ -58,6 +58,21 @@ v7.5.1 (2026-12-25): for openwebui-ui callers, the detail is the account's
 display name (pseudo, audit user.name) instead of the email; the email is
 kept as fallback when the account has no name.
 
+v7.5.2 (2026-12-25): two attribution refinements. (1) Continuity guess for
+the in-flight request (`current`): when it matches neither the n8n DB (locks
+/ executions keep priority) nor the audit log (normal — the audit is written
+at request END), the most recent ALREADY-LABELED audit entry (finished within
+GUESS_MAX_AGE_S = 900 s) is a candidate when the in-flight prompt fits
+[prev prompt + prev output - GUESS_MARGE_BASSE, prev prompt + prev output +
+GUESS_MARGE_HAUTE] (the next request of a conversation = previous prompt +
+previous output + new message). The guess keeps the source caller, suffixes
+the detail with " (supposé)" and adds "guess": true to /attribution — NO new
+Prometheus label (the Grafana panels are frozen on caller/detail/model/
+index); `recent` (completed requests) never carries the suffix (audit
+certainty). (2) The account pseudo (audit user.name, email fallback) is now
+the detail of EVERY audit-labeled caller — generalizes the v7.5.1 rule
+(openwebui-ui only) to opencode-cli / n8n-api.
+
 The permanent-counter engine (deltas, state.json, money, GPU payback,
 rolling averages, cache hit ratio) is backend-agnostic. The backend is
 auto-detected per source (metrics response format), overridable with
@@ -127,6 +142,21 @@ ATTRIB_MATCH_FWD_S = 120.0
 # n8n "builder" assistant thread id (agent_execution.threadId); workflow
 # agent threads start with "workflow:project-...:tg-XXXX".
 ATTRIB_BUILDER_THREAD = "860ff709-985e-4a83-abae-6bed10e83f40"
+# v7.5.2: continuity guess for the in-flight request. The next request of a
+# conversation carries prompt = previous prompt + previous output + new
+# message, so when the in-flight request matches neither the n8n DB nor an
+# audit entry yet, the most recent already-labeled audit entry (finished
+# within GUESS_MAX_AGE_S) is a candidate when its expected prompt
+# (input_tokens + output_tokens) falls within
+# [expected - GUESS_MARGE_BASSE, expected + GUESS_MARGE_HAUTE] of the
+# in-flight prompt_tokens. Real case validated 2026-12-25: 156251 + 1900 =
+# 158151 expected vs 158312 in flight (gap +161). The guess is only a hint:
+# the detail gets a " (supposé)" suffix and /attribution sets "guess": true;
+# no new Prometheus label (Grafana panels frozen on caller/detail/model/
+# index). Completed requests (recent) are never guessed — audit certainty.
+GUESS_MAX_AGE_S = 900.0
+GUESS_MARGE_BASSE = 512
+GUESS_MARGE_HAUTE = 4000
 
 # Raw llama.cpp metric names (v5 and earlier).
 PROMPT_METRIC = "llamacpp:prompt_tokens_total"
@@ -163,7 +193,7 @@ BACKENDS_COUNT_METRIC = "ai:backends_count"
 BACKENDS_TYPES_METRIC = "ai:backends_types"
 UP_METRIC = "ai:tokmeter_up"
 # v7.1: meter version exposed as an info metric (gauge with a version label).
-VERSION = "7.5.0"
+VERSION = "7.5.2"
 VERSION_METRIC = "ai:tokmeter_version"
 
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
@@ -1272,6 +1302,46 @@ def _n8n_refine(ts_start, ts_end, fallback_caller, fallback_detail):
     return fallback_caller, fallback_detail
 
 
+def _detail_from_audit(entry):
+    """Detail label of an audit-labeled caller; returns (caller-neutral) string.
+
+    v7.5.1: for openwebui-ui callers, prefer the account's display name
+    (pseudo, audit user.name) over the email. v7.5.2: the same rule applies
+    to EVERY audit-labeled caller (opencode-cli, n8n-api, ...) — pseudo
+    first, email fallback, empty string when the audit entry carries neither.
+    """
+    return entry.get("name") or entry.get("email") or ""
+
+
+def _guess_current(now, prompt_in_flight, labeled):
+    """v7.5.2: conversation-continuity guess for the in-flight request.
+
+    `labeled` is the list of (timestamp, caller, detail, prompt_tokens,
+    output_tokens) tuples of the audit entries already matched to a completed
+    engine request this pass. Returns (caller, detail + " (supposé)") for the
+    most recent candidate whose end timestamp is within GUESS_MAX_AGE_S of
+    `now` and whose expected prompt (input + output tokens of the source
+    entry) satisfies the conversation-continuity band around prompt_in_flight:
+    expected - GUESS_MARGE_BASSE <= prompt_in_flight <=
+    expected + GUESS_MARGE_HAUTE. None when no candidate qualifies.
+    """
+    best = None
+    for ts, caller, detail, prompt_prec, output_prec in labeled:
+        if ts is None or prompt_prec is None or output_prec is None:
+            continue
+        if now - ts > GUESS_MAX_AGE_S:
+            continue
+        expected = prompt_prec + output_prec
+        if not (expected - GUESS_MARGE_BASSE <= prompt_in_flight
+                <= expected + GUESS_MARGE_HAUTE):
+            continue
+        if best is None or ts > best[0]:
+            best = (ts, caller, detail)
+    if best is None:
+        return None
+    return best[1], "%s (supposé)" % best[2]
+
+
 def attribute_requests(requests, live):
     """Label the recent engine requests and the in-flight one (v7.5).
 
@@ -1283,12 +1353,23 @@ def attribute_requests(requests, live):
     the request END, calibrated 2026-12-25), preferring an exact
     input_tokens == prompt_tokens match and then the closest timestamp.
     Each audit entry is consumed at most once per pass.
+
+    v7.5.2: the in-flight request (`current`) is attributed through the n8n
+    DB first (unchanged priority); when that yields nothing, a
+    conversation-continuity guess (_guess_current) may label it from the most
+    recent already-labeled audit entry — caller of the source, detail
+    suffixed with " (supposé)", and current["guess"] = True. `recent`
+    (completed requests) keeps the audit certainty: never guessed.
     """
     index = {}
     for entry in audit_buffer.values():
         index.setdefault(entry["output_tokens"], []).append(entry)
     used = set()
     recent = []
+    # v7.5.2: audit entries matched to a completed request this pass, as
+    # continuity-guess candidates for the in-flight request:
+    # (timestamp, caller, detail, input_tokens, output_tokens).
+    labeled = []
     for req in requests[:ATTRIB_RECENT_N]:
         if not isinstance(req, dict):
             continue
@@ -1320,21 +1401,24 @@ def attribute_requests(requests, live):
                     best = entry
         if best is not None:
             used.add(best["id"])
-            detail = best["email"] or ""
+            # v7.5.2: pseudo (user.name) preferred, email fallback — for
+            # EVERY audit-labeled caller (generalizes the v7.5.1 rule that
+            # was limited to openwebui-ui).
+            detail = _detail_from_audit(best)
             model = best["model_id"] or ""
             ua = (best["user_agent"] or "").lower()
             if "opencode" in ua:
                 caller = "opencode-cli"
             elif ua.startswith("mozilla"):
                 caller = "openwebui-ui"
-                # v7.5.1: for open-webui UI callers, prefer the account's
-                # display name (pseudo) over the email in the detail.
-                if best.get("name"):
-                    detail = best["name"]
             else:
                 # API UA (n8n and friends): refine through the n8n DB,
                 # fall back to n8n-api with the audit user as detail.
                 caller, detail = _n8n_refine(t, expected_end, "n8n-api", detail)
+            # v7.5.2: keep this labeled entry as a continuity-guess
+            # candidate for the in-flight request.
+            labeled.append((best["timestamp"], caller, detail,
+                            best["input_tokens"], best["output_tokens"]))
         elif t is not None:
             # No audit match at all: the n8n DB is the only signal left.
             caller, detail = _n8n_refine(t, expected_end, "inconnu", "")
@@ -1356,11 +1440,23 @@ def attribute_requests(requests, live):
                       or (state is not None and state != "idle"))
         if active:
             # The in-flight request has no usage in the audit log yet (it is
-            # written at completion), so only the n8n DB can attribute it.
+            # written at completion), so first try the n8n DB (locks /
+            # executions keep priority — v7.5), then the v7.5.2
+            # conversation-continuity guess on the already-labeled audit
+            # entries. Only the guess is flagged ("guess": true) and
+            # suffixed (" (supposé)") — no new Prometheus label.
             now = time.time()
             elapsed = live.get("elapsed_s") or 0.0
             caller, detail = _n8n_refine(now - elapsed - 5, now + 5,
                                          "inconnu", "")
+            guess = False
+            if caller == "inconnu":
+                prompt_flight = live.get("prompt_tokens")
+                if prompt_flight is not None and labeled:
+                    guessed = _guess_current(now, prompt_flight, labeled)
+                    if guessed is not None:
+                        caller, detail = guessed
+                        guess = True
             current = {
                 "state": state,
                 "phase": live.get("phase"),
@@ -1370,6 +1466,7 @@ def attribute_requests(requests, live):
                 "caller": caller,
                 "detail": detail,
                 "model": "",
+                "guess": guess,
             }
     return recent, current
 
