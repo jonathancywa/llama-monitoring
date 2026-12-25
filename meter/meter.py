@@ -38,6 +38,22 @@ Unlike the lifetime cache_hit_ratio it measures the LAST 24 hours only;
 0..1, -1 = unknown (no input tokens in the window or Prometheus query
 failed). Window fixed at 24 h (CACHE_RATIO_WINDOW).
 
+v7.5 (2026-12-25): caller attribution. For every engine request seen in
+the maya `requests` array, the meter attributes the caller by matching it
+against two READ-ONLY sources: the open-webui audit log (chat/completions
+entries carrying usage: output/input tokens + timestamp window — the audit
+timestamp equals the engine request end, calibrated 2026-12-25) and the
+n8n SQLite DB (agents_observation_locks for in-memory jobs, agent_execution
+for builder/workflow agents; DB timestamps are naive UTC strings). UA
+routing: opencode → opencode-cli, browser → openwebui-ui, any other API UA
+→ n8n-api refined through the n8n DB. Exposed as GET /attribution (JSON)
+and as llamacpp:caller_info / llamacpp:caller_recent_info metrics (with a
+neutral ai: alias, the v6+ convention for meter-exposed metrics).
+ATTRIB_ENABLED=false restores the exact v7.4 behaviour. The audit log is
+tail-read (byte offset kept in memory, bounded 2000-entry buffer) and the
+DB is queried at most every 15 s — both happen in the poll loop, the HTTP
+handler only reads cached results (same pattern as the payback gauges).
+
 The permanent-counter engine (deltas, state.json, money, GPU payback,
 rolling averages, cache hit ratio) is backend-agnostic. The backend is
 auto-detected per source (metrics response format), overridable with
@@ -51,12 +67,13 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # v6 (2026-12-18): default lowered from 30 s to 5 s for a more responsive
@@ -82,6 +99,30 @@ PORT = int(os.environ.get("PORT", "9101"))
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 HTTP_TIMEOUT = 10.0
 SEED_RANGE = os.environ.get("SEED_RANGE", "120d")
+
+# v7.5: caller attribution. ATTRIB_ENABLED=false disables everything and
+# restores the exact v7.4 behaviour. AUDIT_LOG_PATH / N8N_DB_PATH default to
+# the container mount points of the open-webui audit log and the n8n SQLite
+# DB (both mounted read-only in production). Missing files degrade the
+# attribution (WARN at startup, no crash); they may appear later (mount
+# added) and are picked up automatically.
+ATTRIB_ENABLED = os.environ.get(
+    "ATTRIB_ENABLED", "true").strip().lower() not in ("false", "0", "no")
+ATTRIB_AUDIT_LOG_PATH = os.environ.get("AUDIT_LOG_PATH", "/audit/audit.log")
+ATTRIB_N8N_DB_PATH = os.environ.get("N8N_DB_PATH", "/n8n-db/database.sqlite")
+# n8n DB refresh TTL: the SQLite file is queried at most every N seconds.
+ATTRIB_DB_REFRESH = 15.0
+# Bounded audit buffer: the N most recent chat/completions audit entries
+# (with usage) are kept in memory; the file itself is only tail-read.
+ATTRIB_BUFFER_MAX = 2000
+# Number of recent engine requests labeled and exposed in /attribution.
+ATTRIB_RECENT_N = 50
+# Audit match window around the engine request: [time - BACK, end + FWD].
+ATTRIB_MATCH_BACK_S = 30.0
+ATTRIB_MATCH_FWD_S = 120.0
+# n8n "builder" assistant thread id (agent_execution.threadId); workflow
+# agent threads start with "workflow:project-...:tg-XXXX".
+ATTRIB_BUILDER_THREAD = "860ff709-985e-4a83-abae-6bed10e83f40"
 
 # Raw llama.cpp metric names (v5 and earlier).
 PROMPT_METRIC = "llamacpp:prompt_tokens_total"
@@ -118,7 +159,7 @@ BACKENDS_COUNT_METRIC = "ai:backends_count"
 BACKENDS_TYPES_METRIC = "ai:backends_types"
 UP_METRIC = "ai:tokmeter_up"
 # v7.1: meter version exposed as an info metric (gauge with a version label).
-VERSION = "7.4.0"
+VERSION = "7.5.0"
 VERSION_METRIC = "ai:tokmeter_version"
 
 AVG_WINDOW = os.environ.get("AVG_WINDOW", "3d")
@@ -215,6 +256,20 @@ avg_warned = False  # v3-style dedup: warn once per failure episode
 # stall a scrape.
 cache_ratio_24h = -1.0
 cache_ratio_warned = False  # v3-style dedup: warn once per failure episode
+# v7.5 attribution state: cached results read by the HTTP handler, computed
+# exclusively by the poll loop (same pattern as the payback/average gauges).
+attrib_current = None  # dict describing the in-flight request, None when idle
+attrib_recent = []     # labeled recent engine requests, newest first
+# Audit log tail state: id -> slim entry (insertion-ordered, bounded), byte
+# offset of the last read, trailing incomplete line kept between reads.
+audit_buffer = {}
+audit_offset = 0
+audit_pending = b""
+audit_warned = False
+# n8n DB cache: locks + recent executions (parsed epochs), refreshed at most
+# every ATTRIB_DB_REFRESH seconds.
+n8n_cache = {"locks": [], "execs": [], "ts": 0.0}
+n8n_warned = False
 
 # maya server_state mapping (v6.1). Maya's live.state has three values
 # (idle / reading / generating) plus a free-form live.phase while generating
@@ -563,9 +618,11 @@ def seed_from_prom(raw_prompt, raw_pred, raw_cached=None):
 
 
 def poll_source(url):
-    """Poll one source URL and return (raw_p, raw_d, raw_c, backend, state, prev) or None on failure.
+    """Poll one source URL and return (raw_p, raw_d, raw_c, backend, state, prev, maya_data) or None on failure.
 
     v7: each source is polled independently; the caller aggregates.
+    v7.5: the 7th element is the parsed maya JSON body (None for llama.cpp
+    sources) so caller attribution can reuse it without a second fetch.
     Returns a tuple ready for accumulation, or None if the poll failed.
     """
     global cached_missing_logged
@@ -599,7 +656,9 @@ def poll_source(url):
             queued=int(live.get("queued") or 0),
             reloading=bool(reload_block) and
             str(reload_block.get("state") or "").lower() in ("waiting", "running"))
-        return (raw_p, raw_d, raw_c, src_backend, src_state, None)
+        # v7.5: the parsed body is returned too (7th element) so the poll
+        # loop can run caller attribution on the `requests`/`live` arrays.
+        return (raw_p, raw_d, raw_c, src_backend, src_state, None, data)
     else:
         try:
             raw_p = parse_counter(body, PROMPT_METRIC)
@@ -635,7 +694,7 @@ def poll_source(url):
             d_prompt, d_decode, d_pred, server_state_by_url.get(url, -1.0),
         )
         new_prev = (raw_p, raw_d, raw_nd if raw_nd is not None else (prev[2] if prev else 0.0))
-        return (raw_p, raw_d, raw_c, src_backend, src_state, new_prev)
+        return (raw_p, raw_d, raw_c, src_backend, src_state, new_prev, None)
 
 
 def poll_once():
@@ -668,7 +727,8 @@ def poll_once():
     best_priority = -1
     detected_backends = set()
 
-    for url, (raw_p, raw_d, raw_c, src_backend, src_state, new_prev) in results:
+    for url, (raw_p, raw_d, raw_c, src_backend, src_state, new_prev,
+               maya_data) in results:
         total_raw_p += raw_p
         total_raw_d += raw_d
         if raw_c is not None:
@@ -695,6 +755,15 @@ def poll_once():
     backend = sorted(detected_backends)[0] if len(detected_backends) == 1 else "mixed"
     backends_count = len(detected_backends)
     backends_types = ",".join(sorted(detected_backends))
+
+    # v7.5: caller attribution. Runs in the poll loop (audit tail-read + n8n
+    # DB query at most every 15 s); never raises, never touches LOCK for
+    # longer than the final cached-result assignment.
+    if ATTRIB_ENABLED:
+        try:
+            attribution_tick([t[6] for _, t in results])
+        except Exception as exc:
+            log("WARN: attribution tick failed: %r" % exc)
 
     if MULTI_SOURCE:
         log("sources: %d up, backends: %s, state: %s" % (len(results), backends_types, int(server_state)))
@@ -960,11 +1029,428 @@ def average_loop():
         time.sleep(AVG_REFRESH)
 
 
+# ---------------------------------------------------------------------------
+# v7.5: caller attribution (open-webui audit log + n8n SQLite DB, read-only).
+# ---------------------------------------------------------------------------
+
+def _prom_esc(v):
+    """Escape a label value for the Prometheus text exposition format."""
+    return (str(v).replace("\\", "\\\\").replace('"', '\\"')
+            .replace("\n", "\\n"))
+
+
+def _parse_db_ts(v):
+    """Convert an n8n DB timestamp to epoch seconds (UTC); None if unparseable.
+
+    Calibrated empirically on 2026-12-25 against real data: n8n stores naive
+    UTC strings ("2026-12-25 14:19:25.699" == epoch 1798208365.699 as UTC,
+    verified against the epoch-ms timestamps embedded in agent_execution
+    timelines). Numbers are accepted as epoch seconds (or ms when > 1e11).
+    """
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        ts = float(v)
+        return ts / 1000.0 if ts > 1e11 else ts
+    s = str(v).strip()
+    if not s:
+        return None
+    try:
+        return _parse_db_ts(float(s))
+    except ValueError:
+        pass
+    try:
+        # Handles ISO ("...T...Z", "+HH:MM" offsets) and the space-separated
+        # n8n format; naive timestamps are interpreted as UTC (calibration).
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    return None
+
+
+def _audit_add(entry):
+    """Add one audit log entry to the bounded buffer (slim copy, dedup by id).
+
+    Only chat/completions entries carrying a usage block are kept (each
+    request produces two audit lines: one with usage and status None, one
+    with status 200 and usage None — the usage line is the informative one).
+    """
+    if not isinstance(entry, dict):
+        return
+    if "chat/completions" not in (entry.get("request_uri") or ""):
+        return
+    usage = entry.get("usage")
+    if not isinstance(usage, dict) or usage.get("output_tokens") is None:
+        return
+    eid = entry.get("id")
+    if eid is None:
+        # Defensive: no id, key on timestamp + tokens (dedup still works).
+        eid = "anon:%s:%s" % (entry.get("timestamp"), usage.get("output_tokens"))
+    if eid in audit_buffer:
+        return  # duplicate line (already seen) — skip
+    user = entry.get("user")
+    audit_buffer[eid] = {
+        "id": eid,
+        "timestamp": entry.get("timestamp"),
+        "user_agent": entry.get("user_agent"),
+        "email": user.get("email") if isinstance(user, dict) else None,
+        "model_id": entry.get("model_id"),
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+    }
+    while len(audit_buffer) > ATTRIB_BUFFER_MAX:
+        audit_buffer.pop(next(iter(audit_buffer)))
+
+
+def refresh_audit():
+    """Tail-read the open-webui audit log; only new bytes are parsed (v7.5).
+
+    The whole file is read once at startup (a few MB, kept as the last
+    ATTRIB_BUFFER_MAX entries); afterwards only bytes appended since the
+    last read are parsed. Rotation/truncation (file smaller than the stored
+    offset) restarts the read from the beginning. A missing file degrades
+    the attribution (WARN once, retried on every poll so a late mount is
+    picked up).
+    """
+    global audit_offset, audit_pending, audit_warned
+    try:
+        size = os.path.getsize(ATTRIB_AUDIT_LOG_PATH)
+    except OSError:
+        if not audit_warned:
+            log("WARN: attribution: audit log %s not accessible; open-webui "
+                "caller matching degraded until it appears"
+                % ATTRIB_AUDIT_LOG_PATH)
+            audit_warned = True
+        return
+    if audit_warned:
+        log("attribution: audit log %s accessible again" % ATTRIB_AUDIT_LOG_PATH)
+        audit_warned = False
+    if size < audit_offset:
+        # Rotated or truncated: restart from the beginning.
+        audit_offset = 0
+        audit_pending = b""
+    if size == audit_offset:
+        return
+    try:
+        with open(ATTRIB_AUDIT_LOG_PATH, "rb") as f:
+            f.seek(audit_offset)
+            chunk = f.read()
+            audit_offset = f.tell()
+    except OSError as exc:
+        log("WARN: attribution: audit log read error (%r)" % exc)
+        return
+    data = audit_pending + chunk
+    lines = data.split(b"\n")
+    audit_pending = lines.pop()  # keep the trailing incomplete line
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            _audit_add(json.loads(raw.decode("utf-8", errors="replace")))
+        except ValueError:
+            continue
+
+
+def refresh_n8n():
+    """Refresh the n8n DB cache (locks + recent executions) at most every
+    ATTRIB_DB_REFRESH seconds (v7.5). Read-only SQLite (mode=ro); the DB is
+    WAL-mode, so the containing directory must be mounted (not just the
+    file). Query failures keep the previous cache and warn once per episode.
+    """
+    global n8n_warned
+    now = time.time()
+    if now - n8n_cache["ts"] < ATTRIB_DB_REFRESH:
+        return
+    n8n_cache["ts"] = now
+    if not os.path.exists(ATTRIB_N8N_DB_PATH):
+        if not n8n_warned:
+            log("WARN: attribution: n8n DB %s not accessible; n8n job "
+                "refinement degraded until it appears" % ATTRIB_N8N_DB_PATH)
+            n8n_warned = True
+        return
+    try:
+        con = sqlite3.connect(
+            "file:%s?mode=ro" % urllib.parse.quote(ATTRIB_N8N_DB_PATH),
+            uri=True, timeout=5)
+        con.row_factory = sqlite3.Row
+        locks = []
+        try:
+            for r in con.execute(
+                    "SELECT agentId, observationScopeId, taskKind, holderId, "
+                    "heldUntil, createdAt, updatedAt FROM "
+                    "agents_observation_locks"):
+                locks.append({
+                    "agent_id": r["agentId"],
+                    "scope": r["observationScopeId"],
+                    "task_kind": r["taskKind"],
+                    "holder": r["holderId"],
+                    "start": _parse_db_ts(r["createdAt"]),
+                    "end": _parse_db_ts(r["heldUntil"]),  # None = open-ended
+                })
+        except sqlite3.Error:
+            pass  # table absent in this n8n version — ignore
+        execs = []
+        try:
+            for r in con.execute(
+                    "SELECT id, threadId, status, startedAt, stoppedAt, model "
+                    "FROM agent_execution ORDER BY rowid DESC LIMIT 200"):
+                execs.append({
+                    "id": r["id"],
+                    "thread_id": r["threadId"],
+                    "status": r["status"],
+                    "model": r["model"],
+                    "start": _parse_db_ts(r["startedAt"]),
+                    "end": _parse_db_ts(r["stoppedAt"]),  # None = running
+                })
+        except sqlite3.Error:
+            pass
+        con.close()
+        n8n_cache["locks"] = locks
+        n8n_cache["execs"] = execs
+        if n8n_warned:
+            log("attribution: n8n DB %s accessible again" % ATTRIB_N8N_DB_PATH)
+            n8n_warned = False
+    except Exception as exc:
+        if not n8n_warned:
+            log("WARN: attribution: n8n DB query failed (%r); keeping the "
+                "previous cache" % exc)
+            n8n_warned = True
+
+
+def _n8n_refine(ts_start, ts_end, fallback_caller, fallback_detail):
+    """Attribute a request window via the n8n DB cache; returns (caller, detail).
+
+    1. agents_observation_locks overlapping [ts_start, ts_end] →
+       n8n:memory:<taskKind> (reflector / observer), detail = agent + scope.
+    2. Otherwise agent_execution overlapping the window (the most recently
+       started one wins — builder executions can be hours long while waiting
+       for a human, so this over-attributes in theory; it is the best signal
+       the DB offers): workflow threads → n8n:workflow:<tg-id>, the builder
+       thread → n8n:builder, anything else → n8n:agent.
+    3. No match → the caller-provided fallback (n8n-api or inconnu).
+    """
+    now = time.time()
+    for lock in n8n_cache["locks"]:
+        start = lock["start"]
+        if start is None:
+            continue
+        end = lock["end"] if lock["end"] is not None else now + 1e9
+        if start - 5 <= ts_end and end >= ts_start:
+            kind = (lock["task_kind"] or "job").lower()
+            return ("n8n:memory:%s" % kind,
+                    "agent=%s scope=%s" % (lock["agent_id"], lock["scope"]))
+    best = None
+    for ex in n8n_cache["execs"]:
+        start = ex["start"]
+        if start is None:
+            continue
+        end = ex["end"] if ex["end"] is not None else now
+        if start - 5 <= ts_end and end >= ts_start:
+            if best is None or start > best["start"]:
+                best = ex
+    if best is not None:
+        tid = best["thread_id"] or ""
+        model = (best["model"] or "").replace("openai/", "")
+        if tid.startswith("workflow:"):
+            caller = "n8n:workflow:%s" % tid.rsplit(":", 1)[-1]
+        elif tid == ATTRIB_BUILDER_THREAD:
+            caller = "n8n:builder"
+        else:
+            caller = "n8n:agent"
+        return (caller, "thread=%s status=%s model=%s"
+                % (tid[:8], best["status"], model))
+    return fallback_caller, fallback_detail
+
+
+def attribute_requests(requests, live):
+    """Label the recent engine requests and the in-flight one (v7.5).
+
+    `requests` is the maya engine array (newest first — calibrated
+    2026-12-25); `live` is the current engine state. Returns
+    (recent_list, current_dict_or_None). Matching rule: an audit entry whose
+    usage.output_tokens equals the engine output_tokens, whose timestamp
+    falls in [time - 30, time + duration_s + 120] (the audit timestamp is
+    the request END, calibrated 2026-12-25), preferring an exact
+    input_tokens == prompt_tokens match and then the closest timestamp.
+    Each audit entry is consumed at most once per pass.
+    """
+    index = {}
+    for entry in audit_buffer.values():
+        index.setdefault(entry["output_tokens"], []).append(entry)
+    used = set()
+    recent = []
+    for req in requests[:ATTRIB_RECENT_N]:
+        if not isinstance(req, dict):
+            continue
+        t = req.get("time")
+        dur = req.get("duration_s") or 0.0
+        out = req.get("output_tokens")
+        prompt = req.get("prompt_tokens")
+        expected_end = (t or 0.0) + dur
+        caller, detail, model = "inconnu", "", ""
+        best = None
+        best_key = None
+        if t is not None and out is not None:
+            lo = t - ATTRIB_MATCH_BACK_S
+            hi = expected_end + ATTRIB_MATCH_FWD_S
+            for entry in index.get(out, []):
+                if entry["id"] in used:
+                    continue
+                ts = entry["timestamp"]
+                if ts is None or not (lo <= ts <= hi):
+                    continue
+                # Prefer an exact input-token match, then the timestamp
+                # closest to the expected request end.
+                exact_in = 0
+                if prompt is not None and entry["input_tokens"] == prompt:
+                    exact_in = 1
+                key = (-exact_in, abs(ts - expected_end))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best = entry
+        if best is not None:
+            used.add(best["id"])
+            detail = best["email"] or ""
+            model = best["model_id"] or ""
+            ua = (best["user_agent"] or "").lower()
+            if "opencode" in ua:
+                caller = "opencode-cli"
+            elif ua.startswith("mozilla"):
+                caller = "openwebui-ui"
+            else:
+                # API UA (n8n and friends): refine through the n8n DB,
+                # fall back to n8n-api with the audit user as detail.
+                caller, detail = _n8n_refine(t, expected_end, "n8n-api", detail)
+        elif t is not None:
+            # No audit match at all: the n8n DB is the only signal left.
+            caller, detail = _n8n_refine(t, expected_end, "inconnu", "")
+        recent.append({
+            "time_iso": (datetime.fromtimestamp(t, tz=timezone.utc)
+                         .isoformat(timespec="seconds") if t is not None else None),
+            "caller": caller,
+            "detail": detail,
+            "model": model,
+            "output_tokens": out,
+            "prompt_tokens": prompt,
+            "duration_s": dur,
+        })
+
+    current = None
+    if isinstance(live, dict):
+        state = live.get("state")
+        active = bool(live.get("active") or live.get("queued")
+                      or (state is not None and state != "idle"))
+        if active:
+            # The in-flight request has no usage in the audit log yet (it is
+            # written at completion), so only the n8n DB can attribute it.
+            now = time.time()
+            elapsed = live.get("elapsed_s") or 0.0
+            caller, detail = _n8n_refine(now - elapsed - 5, now + 5,
+                                         "inconnu", "")
+            current = {
+                "state": state,
+                "phase": live.get("phase"),
+                "prompt_tokens": live.get("prompt_tokens"),
+                "generated": live.get("generated"),
+                "elapsed_s": elapsed,
+                "caller": caller,
+                "detail": detail,
+                "model": "",
+            }
+    return recent, current
+
+
+def attribution_tick(maya_payloads):
+    """One attribution pass, called from poll_once (v7.5). Never raises."""
+    global attrib_recent, attrib_current
+    refresh_audit()
+    refresh_n8n()
+    payload = None
+    for data in maya_payloads:
+        if isinstance(data, dict) and isinstance(data.get("requests"), list):
+            payload = data
+            break
+    if payload is None:
+        return  # no maya source with a requests array: keep the last cache
+    recent, current = attribute_requests(payload.get("requests") or [],
+                                         payload.get("live") or {})
+    with LOCK:
+        attrib_recent = recent
+        attrib_current = current
+
+
+def render_caller_metrics():
+    """Render the v7.5 caller-attribution metrics block ("" when disabled).
+
+    The contract series use the llamacpp: prefix (Grafana panels are built
+    on them); the same series are also exposed with the neutral ai: prefix
+    (the v6+ convention for meter-exposed metrics) as an alias.
+    - caller_info{caller,detail,model} 1 — the in-flight request (series
+      absent when idle);
+    - caller_recent_info{caller,detail,model,index} 1 for the 10 most
+      recent completed requests, index 0 = most recent (bounded cardinality).
+    Existing metrics are never modified by this block.
+    """
+    if not ATTRIB_ENABLED:
+        return ""
+    with LOCK:
+        current = attrib_current
+        recent = list(attrib_recent)
+    parts = []
+    for prefix in ("llamacpp", "ai"):
+        info = "%s:caller_info" % prefix
+        recent_m = "%s:caller_recent_info" % prefix
+        parts.append(
+            "# HELP %s Attribution of the in-flight request (value 1 while a "
+            "request is active; the series is absent when the engine is idle)\n"
+            % info)
+        parts.append("# TYPE %s gauge\n" % info)
+        if current:
+            parts.append(
+                '%s{caller="%%s",detail="%%s",model="%%s"} 1\n'
+                % info
+                % (_prom_esc(current.get("caller")),
+                   _prom_esc(current.get("detail")),
+                   _prom_esc(current.get("model") or "")))
+        parts.append(
+            "# HELP %s Attribution of the recent completed requests (index "
+            "0 = most recent, up to index 9; bounded cardinality)\n"
+            % recent_m)
+        parts.append("# TYPE %s gauge\n" % recent_m)
+        for i, req in enumerate(recent[:10]):
+            parts.append(
+                '%s{caller="%%s",detail="%%s",model="%%s",index="%%d"} 1\n'
+                % recent_m
+                % (_prom_esc(req.get("caller")),
+                   _prom_esc(req.get("detail")),
+                   _prom_esc(req.get("model") or ""), i))
+    return "".join(parts)
+
+
 class MetricsHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/attribution":
+            # v7.5: JSON caller attribution. Reads cached results only (the
+            # poll loop computes them); never touches the audit log or the
+            # n8n DB inline.
+            with LOCK:
+                payload = json.dumps({
+                    "enabled": ATTRIB_ENABLED,
+                    "current": attrib_current,
+                    "recent": attrib_recent,
+                }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if path not in ("/metrics", "/"):
             self.send_error(404)
             return
@@ -1123,6 +1609,9 @@ class MetricsHandler(BaseHTTPRequestHandler):
                VERSION_METRIC, VERSION_METRIC, VERSION_METRIC, VERSION,
                UP_METRIC, UP_METRIC, UP_METRIC, u)
         ).encode("utf-8")
+        # v7.5: caller-attribution block appended after the existing metrics
+        # (empty string when ATTRIB_ENABLED=false — v7.4 output unchanged).
+        body += render_caller_metrics().encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -1167,6 +1656,20 @@ def main():
                        fmt(state["permanent_cached"])))
         else:
             log("state file unreadable/incomplete; will reseed on first poll")
+
+    # v7.5: warn once at startup about missing attribution sources (a late
+    # mount is picked up later by refresh_audit()/refresh_n8n()).
+    if ATTRIB_ENABLED:
+        if not os.path.exists(ATTRIB_AUDIT_LOG_PATH):
+            log("WARN: attribution: audit log %s not found at startup; "
+                "open-webui caller matching degraded until it appears"
+                % ATTRIB_AUDIT_LOG_PATH)
+        if not os.path.exists(ATTRIB_N8N_DB_PATH):
+            log("WARN: attribution: n8n DB %s not found at startup; n8n job "
+                "refinement degraded until it appears" % ATTRIB_N8N_DB_PATH)
+        log("attribution: enabled (audit=%s, n8n-db=%s, buffer<=%d, recent=%d)"
+            % (ATTRIB_AUDIT_LOG_PATH, ATTRIB_N8N_DB_PATH, ATTRIB_BUFFER_MAX,
+               ATTRIB_RECENT_N))
 
     signal.signal(signal.SIGTERM, handle_shutdown)
     signal.signal(signal.SIGINT, handle_shutdown)

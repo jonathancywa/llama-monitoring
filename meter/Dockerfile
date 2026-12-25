@@ -13,7 +13,10 @@ FROM python:3.12-alpine
 COPY meter.py /meter.py
 
 ENV STATE_DIR=/state \
-    PORT=9101
+    PORT=9101 \
+    ATTRIB_ENABLED=true \
+    AUDIT_LOG_PATH=/audit/audit.log \
+    N8N_DB_PATH=/n8n-db/database.sqlite
 
 WORKDIR /state
 VOLUME /state
